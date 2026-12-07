@@ -88,6 +88,8 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         offline: false,
         thumbnails: &[],
         queue_thumbnails: &[],
+        wallpaper: Wallpaper::default(),
+        wallpaper_frame: None,
     };
     let mut capture = |frame: &Frame, template| {
         painter.begin([0.022, 0.018, 0.035]);
@@ -190,6 +192,95 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             );
         }
     }
+
+    let currents_frames = crate::wallpaper_video::test_frames();
+    let poster_bytes = capture(
+        &Frame {
+            wallpaper: Wallpaper::Currents,
+            wallpaper_frame: None,
+            ..base
+        },
+        0,
+    );
+    let video_one = capture(
+        &Frame {
+            wallpaper: Wallpaper::Currents,
+            wallpaper_frame: Some(&currents_frames[0]),
+            lyrics: &line_lyrics,
+            time: 12.2,
+            ..base
+        },
+        0,
+    );
+    let video_two = capture(
+        &Frame {
+            wallpaper: Wallpaper::Currents,
+            wallpaper_frame: Some(&currents_frames[1]),
+            lyrics: &line_lyrics,
+            time: 12.2,
+            ..base
+        },
+        0,
+    );
+    let poster_brightness: u64 = poster_bytes.iter().map(|&b| u64::from(b)).sum();
+    assert!(poster_brightness > 5_000_000, "Currents poster was blank");
+    let frame_diff = video_one
+        .iter()
+        .zip(&video_two)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(
+        frame_diff > 10_000,
+        "Currents video frames did not animate ({frame_diff} bytes changed)"
+    );
+    let [est_idle, est_fading, est_shown] = [0.0, 0.5, 1.0].map(|overlay_opacity| {
+        capture(
+            &Frame {
+                time: 12.2,
+                lyrics: &line_lyrics,
+                overlay_opacity,
+                ..base
+            },
+            0,
+        )
+    });
+    let est_x = (0.199 * W as f32) as usize;
+    let est_y = (0.242 * H as f32) as usize;
+    let est_distance = |image: &[u8]| -> u64 {
+        (est_y - 12..est_y + 12)
+            .map(|y| {
+                let start = (y * W + est_x - 80) * 4;
+                let end = (y * W + est_x + 80) * 4;
+                est_idle[start..end]
+                    .iter()
+                    .zip(&image[start..end])
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let est_partial = est_distance(&est_fading);
+    let est_full = est_distance(&est_shown);
+    assert!(
+        est_partial > 500 && est_partial < est_full,
+        "Estimated word timing notice did not fade with overlay_opacity (partial={est_partial}, full={est_full})"
+    );
+    if let Some(folder) = &outputs {
+        std::fs::create_dir_all(folder).unwrap();
+        let rgb: Vec<u8> = video_two
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0]])
+            .collect();
+        image::save_buffer(
+            folder.join("template-1-currents.png"),
+            &rgb,
+            W as u32,
+            H as u32,
+            image::ColorType::Rgb8,
+        )
+        .unwrap();
+    }
+
     drop(painter);
     unsafe {
         SelectObject(dc, old);

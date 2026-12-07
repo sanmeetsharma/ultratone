@@ -1,14 +1,14 @@
-# Ultratone 2.2.2
+# Ultratone 2.2.3
 
 Ultratone is a native Windows visualizer built in Rust with Direct2D, DirectWrite, WASAPI, and Windows Media Session controls. It runs as a portable executable on 64-bit Windows 11.
 
 ## Use Ultratone
 
-Extract the ZIP and open **Ultratone.exe**. It opens full-screen over the taskbar. Use **Settings** or **Esc** to choose a template, select the audio source, or switch hardware acceleration. Use **Back to scene** or **Esc** to close Settings. **Alt+Tab** returns to other apps and **Alt+F4** closes Ultratone.
+Extract the ZIP and open **Ultratone.exe**. It opens full-screen over the taskbar. Use **Settings** or **Esc** to choose a template, switch Record’s wallpaper, select the audio source, or toggle hardware acceleration. Use **Back to scene** or **Esc** to close Settings. **Alt+Tab** returns to other apps and **Alt+F4** closes Ultratone.
 
 Move the pointer to reveal the Settings shortcut, Record’s player, and any lyrics status message. They fade after five seconds of pointer inactivity. Use **Exit** in Settings to close Ultratone.
 
-Record uses the animated *Tame Impala – The Slow Rush* workshop wallpaper. The app renders the artwork by Neil Krug with the scene’s sand flow and a pulsing highlight. The frame lighting and center disc share the same bass trigger.
+Record lets you switch in **Settings** between two animated *Tame Impala* workshop wallpapers: **The Slow Rush** (artwork by Neil Krug with sand flow and pulsing highlights) and **Currents** (looping 3D chrome and wave animation). The frame lighting and center disc share the same bass trigger.
 
 Ultratone checks GitHub Releases at startup. Open **Settings** to check again or choose **Install update** when it offers a newer build. The app verifies the download, replaces its executable, and reopens with your saved settings. To upgrade from an older build without this button, close it and open the executable from the new ZIP.
 
@@ -23,9 +23,9 @@ The bars and lighting follow the balance of bass, mids, and treble in the captur
 | 1. Record | The center cover and edges pulse with bass. Click the large cover disc in the bottom-left corner to play or pause. The four upcoming tracks appear in a fixed list beside it. |
 | 2. Timeline | Words sit on a scrolling, time-spaced line over glass-treated artwork and faint split-frequency lighting. |
 
-**Sample** fills both scenes with built-in artwork, a synthetic spectrum, original timed words, and a demonstration queue. During playback, Ultratone matches the title, artist, album, and available duration against LRCLIB. It also checks Unison for word timing for eligible personal, noncommercial use. A matching LRC, TTML, or Lyricsfile YAML in **%LOCALAPPDATA%\Ultratone\Lyrics** can supply local timing. Name it after the song or use **Artist - Title**. Word animations follow the supplied timestamps. For line-timed lyrics, Record divides each line evenly across its words and displays an estimated-timing label. Connection errors appear on the scene and Ultratone retries automatically. [LRCLIB](https://lrclib.net/docs) · [Unison](https://unison.betterlyrics.org/)
+**Sample** fills both scenes with built-in artwork, a synthetic spectrum, original timed words, and a demonstration queue. During playback, Ultratone matches the title, artist, album, and available duration against LRCLIB. It also checks Unison for word timing for eligible personal, noncommercial use. A matching LRC, TTML, or Lyricsfile YAML in **%LOCALAPPDATA%\Ultratone\Lyrics** can supply local timing. Name it after the song or use **Artist - Title**. Word animations follow the supplied timestamps. For line-timed lyrics, Record divides each line evenly across its words and displays an estimated-timing label with the transient UI. Connection errors appear on the scene and Ultratone retries automatically. [LRCLIB](https://lrclib.net/docs) · [Unison](https://unison.betterlyrics.org/)
 
-Template 1 reads **Next up** from Spotify's Windows desktop Queue pane. Keep the pane open in Spotify to feed the four-track preview. Tracks played during this Ultratone session retain their artwork in **Recently played**. Upcoming thumbnails are available with direct Spotify queue access or when Ultratone has already seen that cover. The desktop Queue pane provides titles and artists through Windows accessibility.
+Template 1 reads **Next up** from Spotify's Windows desktop Queue pane. Keep the pane open in Spotify to feed the four-track preview. Tracks played during this Ultratone session retain their artwork in **Recently played**. Missing upcoming thumbnails are matched automatically by verified title and artist from public cover-art catalogs and cached in **%LOCALAPPDATA%\Ultratone\Queue Art**, or supplied directly when using Spotify API / Spicetify integration. The desktop Queue pane provides titles and artists through Windows accessibility.
 
 
 For direct Spotify queue access, a developer can set **ULTRATONE_SPOTIFY_CLIENT_ID** to an authorized Spotify app's public client ID when building or launching. In the Spotify developer dashboard, register **http://127.0.0.1:43837/ultratone** as a redirect URI. Selecting the Spotify source starts the browser authorization. Tokens stay in memory. Direct queue access is optional and subject to Spotify's account and app access rules.

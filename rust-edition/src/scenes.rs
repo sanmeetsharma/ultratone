@@ -3,7 +3,10 @@ use crate::{
     paint::{blend, rect, Art, Color, Font, Painter, INK, WHITE},
     playback::{Row, Track},
     timing::{Line, Lyrics},
+    wallpaper::Wallpaper,
+    wallpaper_video::VideoFrame,
 };
+use std::sync::Arc;
 
 #[cfg(test)]
 #[path = "scene_tests.rs"]
@@ -41,6 +44,8 @@ pub struct Frame<'a> {
     pub offline: bool,
     pub thumbnails: &'a [crate::playback::Thumbnail],
     pub queue_thumbnails: &'a [crate::playback::Thumbnail],
+    pub wallpaper: Wallpaper,
+    pub wallpaper_frame: Option<&'a Arc<VideoFrame>>,
 }
 
 impl Frame<'_> {

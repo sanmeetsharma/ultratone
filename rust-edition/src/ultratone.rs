@@ -4,6 +4,7 @@ mod capture;
 mod paint;
 mod playback;
 mod queue;
+mod queue_art;
 mod record;
 mod scenes;
 mod spicetify;
@@ -12,12 +13,14 @@ mod spotify;
 mod timing;
 mod update;
 mod wallpaper;
+mod wallpaper_video;
 
 use capture::{Signal, Source};
 use paint::{rect, Font, Painter, Rect, WHITE};
 use playback::{Control, Row, Track};
 use scenes::{Frame, TEMPLATES};
 use serde::{Deserialize, Serialize};
+use wallpaper::Wallpaper;
 use std::{
     fs,
     io::Write,
@@ -88,6 +91,7 @@ fn http_agent_with_timeout(seconds: u64) -> ureq::Agent {
 #[serde(default)]
 struct Settings {
     template: usize,
+    wallpaper: Wallpaper,
     source: Source,
     hardware: bool,
 }
@@ -96,6 +100,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             template: 0,
+            wallpaper: Wallpaper::default(),
             source: Source::Spotify,
             hardware: true,
         }
@@ -106,10 +111,13 @@ impl Default for Settings {
 #[test]
 fn spotify_is_the_default_source_with_saved_choices_preserved() {
     assert_eq!(Settings::default().source, Source::Spotify);
+    assert_eq!(Settings::default().wallpaper, Wallpaper::SlowRush);
     let partial: Settings = serde_json::from_str(r#"{"template":5}"#).unwrap();
     assert_eq!(partial.source, Source::Spotify);
-    let saved: Settings = serde_json::from_str(r#"{"source":"System"}"#).unwrap();
+    assert_eq!(partial.wallpaper, Wallpaper::SlowRush);
+    let saved: Settings = serde_json::from_str(r#"{"source":"System","wallpaper":"Currents"}"#).unwrap();
     assert_eq!(saved.source, Source::System);
+    assert_eq!(saved.wallpaper, Wallpaper::Currents);
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +126,7 @@ enum Action {
     Resume,
     Exit,
     Template(usize),
+    Wallpaper(Wallpaper),
     Source(Source),
     Hardware,
     Update,
@@ -151,6 +160,9 @@ struct App {
     controls: SyncSender<Control>,
     queue: Arc<Mutex<queue::Queue>>,
     queue_copy: queue::Queue,
+    queue_art: queue_art::Lookup,
+    queue_thumbnails: Vec<playback::Thumbnail>,
+    currents: wallpaper_video::Currents,
     history: Vec<Row>,
     history_art: Vec<playback::Thumbnail>,
     spotify: Option<spotify::Connector>,
@@ -200,6 +212,8 @@ impl App {
         capture::start(source.clone(), published.clone(), capture_status.clone());
         playback::start(source.clone(), playback.clone(), commands);
         queue::start(source.clone(), queue.clone());
+        let queue_art = queue_art::Lookup::start(directory.join("Queue Art"));
+        let currents = wallpaper_video::Currents::start(directory.join("Wallpapers"));
         let spotify = spotify::Connector::start(source.clone());
         playback::lyric_worker(directory.join("Lyrics"), requests.clone(), send);
         Self {
@@ -220,6 +234,9 @@ impl App {
             controls,
             queue,
             queue_copy: queue::Queue::default(),
+            queue_art,
+            queue_thumbnails: Vec::with_capacity(12),
+            currents,
             history: Vec::with_capacity(20),
             history_art: Vec::with_capacity(20),
             spotify,
@@ -292,6 +309,11 @@ impl App {
                 self.settings.template = i;
                 self.save();
             }
+            Action::Wallpaper(wallpaper) if wallpaper != self.settings.wallpaper => {
+                self.settings.wallpaper = wallpaper;
+                self.save();
+            }
+            Action::Wallpaper(_) => {}
             Action::Hardware => {
                 self.settings.hardware = !self.settings.hardware;
                 self.canvas = None;
@@ -598,6 +620,43 @@ impl App {
         let motion = now.duration_since(self.start).as_secs_f32();
         self.hits.clear();
         let overlay_opacity = overlay_opacity(self.pointer, now);
+        let wallpaper_frame = self.currents.frame(
+            self.settings.template == 0 && self.settings.wallpaper == Wallpaper::Currents,
+        );
+        let linked_thumbs = linked.map_or(&[][..], |queue| queue.thumbnails.as_slice());
+        let fetched_thumbs = if !sample && self.settings.template == 0 {
+            self.queue_art.covers(
+                rows.iter()
+                    .take(record::VISIBLE_QUEUE_ROWS)
+                    .filter(|row| {
+                        !self
+                            .history_art
+                            .iter()
+                            .chain(linked_thumbs)
+                            .any(|thumb| thumb.row == **row)
+                    }),
+            )
+        } else {
+            self.queue_art.covers(std::iter::empty())
+        };
+        let queue_thumbnails: &[playback::Thumbnail] = if linked_thumbs.is_empty() {
+            fetched_thumbs.as_slice()
+        } else if fetched_thumbs.is_empty() {
+            linked_thumbs
+        } else {
+            self.queue_thumbnails.clear();
+            self.queue_thumbnails
+                .extend(linked_thumbs.iter().map(|thumb| playback::Thumbnail {
+                    row: thumb.row.clone(),
+                    image: thumb.image.clone(),
+                }));
+            self.queue_thumbnails
+                .extend(fetched_thumbs.iter().map(|thumb| playback::Thumbnail {
+                    row: thumb.row.clone(),
+                    image: thumb.image.clone(),
+                }));
+            &self.queue_thumbnails
+        };
         let canvas = self.canvas.as_mut().unwrap();
         let f = Frame {
             width,
@@ -615,7 +674,9 @@ impl App {
             loading: self.loading,
             offline: self.retry_at.is_some(),
             thumbnails: &self.history_art,
-            queue_thumbnails: linked.map_or(&[], |queue| queue.thumbnails.as_slice()),
+            queue_thumbnails,
+            wallpaper: self.settings.wallpaper,
+            wallpaper_frame: wallpaper_frame.as_ref(),
         };
         canvas.begin([0.022, 0.018, 0.035]);
         scenes::draw(canvas, &f, self.settings.template);
@@ -748,6 +809,63 @@ fn chip(p: &mut Painter, r: Rect, text: &str, s: f32, selected: f32) {
     );
 }
 
+fn option_card(
+    p: &mut Painter,
+    bounds: Rect,
+    index: usize,
+    title: &str,
+    desc: &str,
+    s: f32,
+    active: bool,
+) {
+    let box_x = bounds.left;
+    let y = bounds.top;
+    let height = bounds.bottom - bounds.top;
+    p.rounded(
+        bounds,
+        8.0 * s,
+        if active {
+            [0.160, 0.079, 0.095]
+        } else {
+            [0.085, 0.068, 0.103]
+        },
+        1.0,
+    );
+    p.outline(
+        bounds,
+        8.0 * s,
+        if active { TITLE_COLOR } else { MUTE },
+        if active { 0.88 } else { 0.20 },
+    );
+    p.text(
+        &format!("{:02}", index + 1),
+        Font::Mono,
+        16.0 * s,
+        box_x + 15.0 * s,
+        y + height * 0.49,
+        TITLE_COLOR,
+        if active { 1.0 } else { 0.77 },
+    );
+    p.text(
+        title,
+        Font::Bold,
+        20.0 * s,
+        box_x + 58.0 * s,
+        y + height * 0.32,
+        WHITE,
+        1.0,
+    );
+    p.text(
+        desc,
+        Font::Sans,
+        14.0 * s,
+        box_x + 58.0 * s,
+        y + height * 0.71,
+        MUTE,
+        0.96,
+    );
+}
+
 fn draw_settings(
     p: &mut Painter,
     hits: &mut Vec<(Rect, Action)>,
@@ -759,16 +877,16 @@ fn draw_settings(
 ) {
     let s = (w / 1400.0).min(h / 865.0);
     let left = w * 0.5 - 510.0 * s;
-    let top = h * 0.5 - 235.0 * s;
+    let top = h * 0.5 - 287.0 * s;
     p.fill(rect(0.0, 0.0, w, h), [0.025, 0.020, 0.038], 0.85);
     p.rounded(
-        rect(left, top, 1020.0 * s, 470.0 * s),
+        rect(left, top, 1020.0 * s, 574.0 * s),
         17.0 * s,
         [0.062, 0.048, 0.072],
         0.98,
     );
     p.outline(
-        rect(left, top, 1020.0 * s, 470.0 * s),
+        rect(left, top, 1020.0 * s, 574.0 * s),
         17.0 * s,
         TITLE_COLOR,
         0.43,
@@ -800,68 +918,45 @@ fn draw_settings(
         1.0,
     );
     for (i, &(template, title, desc)) in TEMPLATES.iter().enumerate() {
-        let box_x = x + i as f32 * 478.0 * s;
-        let y = top + 136.0 * s;
-        let bounds = rect(box_x, y, 464.0 * s, 66.0 * s);
-        let active = settings.template == template;
-        p.rounded(
-            bounds,
-            8.0 * s,
-            if active {
-                [0.160, 0.079, 0.095]
-            } else {
-                [0.085, 0.068, 0.103]
-            },
-            1.0,
-        );
-        p.outline(
-            bounds,
-            8.0 * s,
-            if active { TITLE_COLOR } else { MUTE },
-            if active { 0.88 } else { 0.20 },
-        );
-        p.text(
-            &format!("{:02}", i + 1),
-            Font::Mono,
-            16.0 * s,
-            box_x + 15.0 * s,
-            y + 32.0 * s,
-            TITLE_COLOR,
-            if active { 1.0 } else { 0.77 },
-        );
-        p.text(
-            title,
-            Font::Bold,
-            21.0 * s,
-            box_x + 58.0 * s,
-            y + 20.0 * s,
-            WHITE,
-            1.0,
-        );
-        p.text(
-            desc,
-            Font::Sans,
-            14.0 * s,
-            box_x + 58.0 * s,
-            y + 46.0 * s,
-            MUTE,
-            0.96,
-        );
+        let bounds = rect(x + i as f32 * 478.0 * s, top + 136.0 * s, 464.0 * s, 66.0 * s);
+        option_card(p, bounds, i, title, desc, s, settings.template == template);
         hits.push((bounds, Action::Template(template)));
+    }
+    p.text(
+        "RECORD WALLPAPER",
+        Font::Mono,
+        15.0 * s,
+        x,
+        top + 228.0 * s,
+        TITLE_COLOR,
+        1.0,
+    );
+    for (i, wallpaper) in Wallpaper::ALL.into_iter().enumerate() {
+        let bounds = rect(x + i as f32 * 478.0 * s, top + 253.0 * s, 464.0 * s, 58.0 * s);
+        option_card(
+            p,
+            bounds,
+            i,
+            wallpaper.label(),
+            wallpaper.description(),
+            s,
+            settings.wallpaper == wallpaper,
+        );
+        hits.push((bounds, Action::Wallpaper(wallpaper)));
     }
     p.text(
         "AUDIO SOURCE",
         Font::Mono,
         15.0 * s,
         x,
-        top + 230.0 * s,
+        top + 337.0 * s,
         TITLE_COLOR,
         1.0,
     );
     for (i, source) in Source::ALL.into_iter().enumerate() {
         let bounds = rect(
             x + i as f32 * 158.0 * s,
-            top + 257.0 * s,
+            top + 362.0 * s,
             152.0 * s,
             45.0 * s,
         );
@@ -891,16 +986,16 @@ fn draw_settings(
         Font::Sans,
         14.0 * s,
         x,
-        top + 326.0 * s,
+        top + 431.0 * s,
         940.0 * s,
         MUTE,
         0.90,
     );
     p.line(
         x,
-        top + 358.0 * s,
+        top + 462.0 * s,
         left + 982.0 * s,
-        top + 358.0 * s,
+        top + 462.0 * s,
         1.0,
         MUTE,
         0.23,
@@ -910,7 +1005,7 @@ fn draw_settings(
         Font::Bold,
         20.0 * s,
         x,
-        top + 399.0 * s,
+        top + 503.0 * s,
         WHITE,
         1.0,
     );
@@ -926,11 +1021,11 @@ fn draw_settings(
         Font::Sans,
         14.0 * s,
         x,
-        top + 431.0 * s,
+        top + 535.0 * s,
         MUTE,
         0.92,
     );
-    let gpu = rect(left + 882.0 * s, top + 386.0 * s, 100.0 * s, 48.0 * s);
+    let gpu = rect(left + 882.0 * s, top + 490.0 * s, 100.0 * s, 48.0 * s);
     chip(
         p,
         gpu,
@@ -939,7 +1034,7 @@ fn draw_settings(
         f32::from(settings.hardware),
     );
     hits.push((gpu, Action::Hardware));
-    let button = rect(left + 666.0 * s, top + 386.0 * s, 186.0 * s, 48.0 * s);
+    let button = rect(left + 666.0 * s, top + 490.0 * s, 186.0 * s, 48.0 * s);
     chip(
         p,
         button,
@@ -952,7 +1047,7 @@ fn draw_settings(
         Font::Sans,
         12.0 * s,
         left + 620.0 * s,
-        top + 451.0 * s,
+        top + 555.0 * s,
         362.0 * s,
         MUTE,
         0.90,
@@ -1275,6 +1370,117 @@ fn main() {
                 w!("Ultratone"),
                 MB_ICONERROR,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::*;
+
+    #[test]
+    fn settings_layout_exposes_non_overlapping_wallpaper_and_source_controls() {
+        const W: usize = 1280;
+        const H: usize = 720;
+        let mut bits = std::ptr::null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W as i32,
+                biHeight: -(H as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let bitmap =
+            unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .unwrap();
+        let old = unsafe { SelectObject(dc, bitmap.into()) };
+        let mut painter = Painter::for_dc(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            },
+        )
+        .unwrap();
+
+        let settings = Settings {
+            wallpaper: Wallpaper::Currents,
+            ..Settings::default()
+        };
+        let update = update::State::Current;
+        let mut hits = Vec::new();
+        painter.begin([0.022, 0.018, 0.035]);
+        draw_settings(
+            &mut painter,
+            &mut hits,
+            &settings,
+            W as f32,
+            H as f32,
+            "",
+            &update,
+        );
+        painter.end().unwrap();
+
+        for (i, (a, _)) in hits.iter().enumerate() {
+            assert!(a.left >= 0.0 && a.right <= W as f32 && a.right > a.left);
+            assert!(a.top >= 0.0 && a.bottom <= H as f32 && a.bottom > a.top);
+            for (b, _) in &hits[i + 1..] {
+                let overlap =
+                    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+                assert!(!overlap, "Settings controls overlapped");
+            }
+        }
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::SlowRush))));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::Currents))));
+        for source in Source::ALL {
+            assert!(hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Source(s) if *s == source)));
+        }
+        for (template, _, _) in TEMPLATES {
+            assert!(hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Template(t) if *t == template)));
+        }
+
+        if let Some(folder) = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from) {
+            std::fs::create_dir_all(&folder).unwrap();
+            let raw = unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4)
+            };
+            let rgb: Vec<u8> = raw
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect();
+            image::save_buffer(
+                folder.join("settings.png"),
+                &rgb,
+                W as u32,
+                H as u32,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
+        }
+
+        drop(painter);
+        unsafe {
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
         }
     }
 }

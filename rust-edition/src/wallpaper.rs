@@ -1,4 +1,30 @@
 use image::{Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wallpaper {
+    #[default]
+    SlowRush,
+    Currents,
+}
+
+impl Wallpaper {
+    pub const ALL: [Self; 2] = [Self::SlowRush, Self::Currents];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SlowRush => "The Slow Rush",
+            Self::Currents => "Currents",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SlowRush => "Animated sand flow and pulsing light",
+            Self::Currents => "Looping chrome sphere and wave field",
+        }
+    }
+}
 
 const FLOW_FPS: f32 = 20.0;
 const FLOW_PERIOD: f32 = 10.0;

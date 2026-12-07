@@ -6,6 +6,8 @@ native/obj/
 native/publish/
 rust-edition/assets/*
 !rust-edition/assets/slow-rush*
+!rust-edition/assets/currents.mp4
+!rust-edition/assets/currents-poster.jpg
 !rust-edition/assets/still-current.webp
 !rust-edition/assets/ultratone.*
 .codex-attachments/

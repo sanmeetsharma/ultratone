@@ -1,6 +1,7 @@
 use crate::{
     playback::Artwork,
-    wallpaper::{sun_pulse, SandFlow},
+    wallpaper::{sun_pulse, SandFlow, Wallpaper},
+    wallpaper_video::VideoFrame,
 };
 use image::RgbaImage;
 use std::{collections::HashMap, sync::Arc};
@@ -61,7 +62,7 @@ pub enum Font {
     Bold,
     Heavy,
     Mono,
-    Serif,
+    LightItalic,
 }
 
 impl Font {
@@ -87,9 +88,9 @@ impl Font {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
             ),
-            Self::Serif => (
-                w!("Georgia"),
-                DWRITE_FONT_WEIGHT_BOLD,
+            Self::LightItalic => (
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_LIGHT,
                 DWRITE_FONT_STYLE_ITALIC,
             ),
         }
@@ -98,7 +99,7 @@ impl Font {
 
 type Label = (IDWriteTextLayout, f32, f32);
 
-struct Wallpaper {
+struct SandWallpaper {
     base: ID2D1Bitmap,
     highlights: ID2D1Bitmap,
     sand: ID2D1Bitmap,
@@ -118,13 +119,16 @@ pub struct Painter {
     brush: ID2D1SolidColorBrush,
     rounded_stroke: Option<ID2D1StrokeStyle>,
     perimeter: Option<([u8; 3], u32, ID2D1Bitmap)>,
-    wallpaper: Option<Wallpaper>,
+    wallpaper: Option<SandWallpaper>,
+    currents_poster: Option<ID2D1Bitmap>,
+    currents_video: Option<(u32, u32, ID2D1Bitmap)>,
+    currents_source: Option<Arc<VideoFrame>>,
     brand: Option<ID2D1Bitmap>,
     thumbnails: Vec<(Arc<RgbaImage>, ID2D1Bitmap)>,
     glows: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
     formats: HashMap<Font, IDWriteTextFormat>,
     labels: HashMap<(Font, String), Label>,
-    outlines: HashMap<(Font, char), ID2D1PathGeometry>,
+    outlines: HashMap<(Font, String), ID2D1PathGeometry>,
     disc_brush: Option<ID2D1BitmapBrush>,
     artwork: Option<Arc<Artwork>>,
     cover: Option<ID2D1Bitmap>,
@@ -210,6 +214,9 @@ impl Painter {
                 }),
                 perimeter: None,
                 wallpaper: None,
+                currents_poster: None,
+                currents_video: None,
+                currents_source: None,
                 brand: None,
                 thumbnails: Vec::new(),
                 target,
@@ -367,10 +374,81 @@ impl Painter {
         }
     }
 
-    pub fn wallpaper(&mut self, area: Rect, time: f32) -> Result<()> {
+    pub fn wallpaper(
+        &mut self,
+        area: Rect,
+        time: f32,
+        kind: Wallpaper,
+        video: Option<&Arc<VideoFrame>>,
+    ) -> Result<()> {
+        if kind == Wallpaper::Currents {
+            self.wallpaper = None;
+            if let Some(frame) = video {
+                let stale = self
+                    .currents_video
+                    .as_ref()
+                    .is_none_or(|(w, h, _)| (*w, *h) != (frame.width, frame.height));
+                if stale {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let bitmap = unsafe {
+                        self.target.CreateBitmap(
+                            D2D_SIZE_U {
+                                width: frame.width,
+                                height: frame.height,
+                            },
+                            Some(frame.pixels.as_ptr().cast()),
+                            frame.width * 4,
+                            &props,
+                        )?
+                    };
+                    self.currents_video = Some((frame.width, frame.height, bitmap));
+                    self.currents_source = Some(frame.clone());
+                } else if !self
+                    .currents_source
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, frame))
+                {
+                    if let Some((_, _, bitmap)) = &self.currents_video {
+                        unsafe {
+                            bitmap.CopyFromMemory(
+                                None,
+                                frame.pixels.as_ptr().cast(),
+                                frame.width * 4,
+                            )?;
+                        }
+                    }
+                    self.currents_source = Some(frame.clone());
+                }
+                if let Some((_, _, bitmap)) = &self.currents_video {
+                    self.draw_cover(bitmap, area, 1.0);
+                    return Ok(());
+                }
+            }
+            if self.currents_poster.is_none() {
+                let poster =
+                    image::load_from_memory(include_bytes!("../assets/currents-poster.jpg"))
+                        .expect("valid bundled Currents poster")
+                        .into_rgba8();
+                self.currents_poster = Some(self.bitmap(&poster)?);
+            }
+            if let Some(bitmap) = &self.currents_poster {
+                self.draw_cover(bitmap, area, 1.0);
+            }
+            return Ok(());
+        }
+
+        self.currents_video = None;
+        self.currents_source = None;
         if self.wallpaper.is_none() {
             let flow = SandFlow::load();
-            self.wallpaper = Some(Wallpaper {
+            self.wallpaper = Some(SandWallpaper {
                 base: self.bitmap(&flow.base)?,
                 highlights: self.bitmap(&flow.highlights)?,
                 sand: self.bitmap(&flow.frame)?,
@@ -627,8 +705,8 @@ impl Painter {
         self.text(text, font, size, x - width / 2.0, y, color, alpha);
     }
 
-    fn letter_path(&mut self, font: Font, letter: char) -> Option<ID2D1PathGeometry> {
-        let key = (font, letter);
+    fn word_path(&mut self, font: Font, text: &str) -> Option<ID2D1PathGeometry> {
+        let key = (font, text.to_owned());
         if let Some(path) = self.outlines.get(&key) {
             return Some(path.clone());
         }
@@ -654,19 +732,27 @@ impl Painter {
                 .ok()?
                 .CreateFontFace()
                 .ok()?;
-            let mut glyph = 0;
-            face.GetGlyphIndices(&(letter as u32), 1, &mut glyph).ok()?;
+            let codes: Vec<u32> = text.chars().map(u32::from).collect();
+            let count = codes.len() as u32;
+            let mut glyphs = vec![0; codes.len()];
+            face.GetGlyphIndices(codes.as_ptr(), count, glyphs.as_mut_ptr()).ok()?;
+            if count == 0 || glyphs.contains(&0) {
+                return None;
+            }
             let path = self.target.GetFactory().ok()?.CreatePathGeometry().ok()?;
             let sink = path.Open().ok()?;
-            face.GetGlyphRunOutline(48.0, &glyph, None, None, 1, false, false, &sink)
+            face.GetGlyphRunOutline(48.0, glyphs.as_ptr(), None, None, count, false, false, &sink)
                 .ok()?;
             sink.Close().ok()?;
+            if self.outlines.len() >= 300 {
+                self.outlines.clear();
+            }
             self.outlines.insert(key, path.clone());
             Some(path)
         }
     }
 
-    pub fn outlined_letter(
+    pub fn outlined_word(
         &mut self,
         text: &str,
         font: Font,
@@ -676,11 +762,8 @@ impl Painter {
         color: Color,
         alpha: f32,
     ) {
-        let Some(path) = text
-            .chars()
-            .next()
-            .and_then(|letter| self.letter_path(font, letter))
-        else {
+        // Keep shaped scripts on the normal text path instead of splitting their glyph clusters.
+        let Some(path) = text.is_ascii().then(|| self.word_path(font, text)).flatten() else {
             self.text(text, font, size, x, y, color, alpha);
             return;
         };

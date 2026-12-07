@@ -4,12 +4,12 @@ use crate::{
     scenes::Frame,
     timing::Line,
 };
-use std::{f32::consts::TAU, sync::OnceLock};
+use std::{f32::consts::TAU, hash::{BuildHasher, RandomState}, sync::OnceLock};
 
 const DARK: Color = [0.020, 0.023, 0.034];
 const RAYS: usize = 144;
 const SENSITIVITY: f32 = 0.85;
-const VISIBLE_QUEUE_ROWS: usize = 4;
+pub(crate) const VISIBLE_QUEUE_ROWS: usize = 4;
 
 fn bass_bump(bass: f32) -> f32 {
     const THRESHOLD: f32 = 0.36;
@@ -19,7 +19,9 @@ fn bass_bump(bass: f32) -> f32 {
 pub fn backdrop(p: &mut Painter, f: &Frame, color: Color) {
     let (w, h) = (f.width, f.height);
     let area = rect(0., 0., w, h);
-    if p.wallpaper(area, f.motion).is_ok() {
+    if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame)
+        .is_ok()
+    {
         p.fill(area, DARK, 0.23);
         p.glow(w * 0.20, h * 0.34, w * 0.31, h * 0.32, DARK, 0.74);
     } else {
@@ -322,6 +324,14 @@ fn transport(p: &Painter, f: &Frame, ink: Color) {
     }
 }
 
+fn word_style(roll: u64) -> (Font, bool) {
+    match roll % 10 {
+        7 | 8 => (Font::Heavy, true),
+        9 => (Font::LightItalic, false),
+        _ => (Font::Heavy, false),
+    }
+}
+
 fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, color: Color) {
     let s = f.scale();
     let width = f.width * 0.29;
@@ -337,15 +347,13 @@ fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, col
         });
     let accent = (line.words.len() >= 3 && seed % 3 == 0)
         .then(|| 1 + seed as usize % (line.words.len() - 2));
+    static STYLE_RANDOM: OnceLock<RandomState> = OnceLock::new();
+    let styles = STYLE_RANDOM.get_or_init(RandomState::new);
+    let track = f.track.map(|track| track.id.as_str());
+    let start = line.words.first().map(|word| word.start.to_bits());
     for (index, word) in line.words.iter().enumerate() {
         let label = word.text.to_uppercase();
-        let variety =
-            seed.rotate_left(index as u32 % 32) ^ (index as u32).wrapping_mul(0x9e37_79b9);
-        let font = match variety % 7 {
-            0 => Font::Serif,
-            1 => Font::Mono,
-            _ => Font::Heavy,
-        };
+        let (font, outline) = word_style(styles.hash_one((track, start, seed, index)));
         let base = match label.chars().count() {
             0..=2 => 28.,
             3 => 37.,
@@ -366,16 +374,6 @@ fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, col
         if !row.2.is_empty() {
             row.0 += gap;
         }
-        let outline = label
-            .char_indices()
-            .nth(2 + (variety % 2) as usize)
-            .filter(|(_, letter)| letter.is_ascii_alphabetic())
-            .or_else(|| {
-                label
-                    .char_indices()
-                    .nth(2)
-                    .filter(|(_, letter)| letter.is_ascii_alphabetic())
-            });
         row.2.push((label, font, size, row.0, outline));
         row.0 += advance;
         row.1 = row.1.max(size);
@@ -413,19 +411,11 @@ fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, col
             let y = y + (1. - settle) * 5. * s;
             let ink = blend(WHITE, color, if is_active { 0.18 } else { 0.05 });
             let alpha = 0.48 + settle * 0.52;
-            let solid = |p: &mut Painter, text: &str, x| {
-                p.text(text, *font, *size, x + s, y + 2. * s, DARK, 0.72 * settle);
-                p.text(text, *font, *size, x, y, ink, alpha);
-            };
-            if let Some((start, letter)) = *outline {
-                let end = start + letter.len_utf8();
-                let letter_x = x + p.width(&label[..start], *font, *size);
-                let tail_x = x + p.width(&label[..end], *font, *size);
-                solid(p, &label[..start], x);
-                p.outlined_letter(&label[start..end], *font, *size, letter_x, y, ink, alpha);
-                solid(p, &label[end..], tail_x);
+            if *outline {
+                p.outlined_word(label, *font, *size, x, y, ink, alpha);
             } else {
-                solid(p, label, x);
+                p.text(label, *font, *size, x + s, y + 2. * s, DARK, 0.72 * settle);
+                p.text(label, *font, *size, x, y, ink, alpha);
             }
             cursor += 1;
         }
@@ -438,16 +428,37 @@ pub fn lyrics(p: &mut Painter, f: &Frame, color: Color) {
         words(p, f, line, word, phase, color);
     } else if let Some((line, word, phase)) = f.lyrics.estimated_at(f.time) {
         words(p, f, line, word, phase, color);
-        p.center(
-            "Estimated word timing",
-            Font::Sans,
-            11. * f.scale(),
-            f.width * 0.199,
-            f.height * 0.242,
-            WHITE,
-            0.75,
-        );
+        if f.overlay_opacity > 0.0 {
+            p.center(
+                "Estimated word timing",
+                Font::Sans,
+                11. * f.scale(),
+                f.width * 0.199,
+                f.height * 0.242,
+                WHITE,
+                0.75 * f.overlay_opacity,
+            );
+        }
     } else if let Some((line, word, phase)) = f.lyrics.display(f.time) {
         words(p, f, line, word, phase, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_style_distribution_matches_7_2_1_odds() {
+        let mut counts = [0; 3];
+        for roll in 0..10_u64 {
+            match word_style(roll) {
+                (Font::Heavy, false) => counts[0] += 1,
+                (Font::Heavy, true) => counts[1] += 1,
+                (Font::LightItalic, false) => counts[2] += 1,
+                _ => unreachable!("unexpected style combination"),
+            }
+        }
+        assert_eq!(counts, [7, 2, 1]);
     }
 }
