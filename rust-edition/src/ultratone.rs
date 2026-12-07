@@ -96,10 +96,20 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             template: 0,
-            source: Source::System,
+            source: Source::Spotify,
             hardware: true,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn spotify_is_the_default_source_with_saved_choices_preserved() {
+    assert_eq!(Settings::default().source, Source::Spotify);
+    let partial: Settings = serde_json::from_str(r#"{"template":5}"#).unwrap();
+    assert_eq!(partial.source, Source::Spotify);
+    let saved: Settings = serde_json::from_str(r#"{"source":"System"}"#).unwrap();
+    assert_eq!(saved.source, Source::System);
 }
 
 #[derive(Clone, Copy)]

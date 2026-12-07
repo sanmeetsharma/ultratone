@@ -14,7 +14,7 @@ Ultratone checks GitHub Releases at startup. Open **Settings** to check again or
 
 Hardware acceleration is on for new installations. The toggle takes effect immediately. GPU rendering falls back to software when a hardware target is unavailable.
 
-Choose **Spotify** for the Windows desktop client. Choose **Chrome**, **Edge**, or **Firefox** for YouTube or other media in that browser. **System audio** captures the default output device. The selected browser source includes audio from all its tabs. Playback metadata, timing, and artwork come from the Windows session exposed by the player.
+**Spotify** is the default audio source and captures the Windows desktop client. Choose **Chrome**, **Edge**, or **Firefox** for YouTube or other media in that browser. **System audio** captures the default output device. The selected browser source includes audio from all its tabs. Playback metadata, timing, and artwork come from the Windows session exposed by the player.
 
 The bars and lighting follow the balance of bass, mids, and treble in the captured music. Changing playback volume preserves that balance. The lights ease back to their idle state when the captured signal fades into silence.
 
