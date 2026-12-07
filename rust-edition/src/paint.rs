@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use windows::{
     core::{w, Interface, Result, PCWSTR},
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_FAIL, HWND},
         Graphics::{
             Direct2D::{Common::*, *},
             DirectWrite::*,
@@ -121,8 +121,9 @@ pub struct Painter {
     perimeter: Option<([u8; 3], u32, ID2D1Bitmap)>,
     wallpaper: Option<SandWallpaper>,
     currents_poster: Option<ID2D1Bitmap>,
-    currents_video: Option<(u32, u32, ID2D1Bitmap)>,
-    currents_source: Option<Arc<VideoFrame>>,
+    video_wallpaper: Option<(u32, u32, ID2D1Bitmap)>,
+    video_source: Option<Arc<VideoFrame>>,
+    custom_image: Option<(Arc<RgbaImage>, ID2D1Bitmap)>,
     brand: Option<ID2D1Bitmap>,
     thumbnails: Vec<(Arc<RgbaImage>, ID2D1Bitmap)>,
     glows: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
@@ -215,8 +216,9 @@ impl Painter {
                 perimeter: None,
                 wallpaper: None,
                 currents_poster: None,
-                currents_video: None,
-                currents_source: None,
+                video_wallpaper: None,
+                video_source: None,
+                custom_image: None,
                 brand: None,
                 thumbnails: Vec::new(),
                 target,
@@ -374,62 +376,68 @@ impl Painter {
         }
     }
 
+    fn draw_video_frame(&mut self, area: Rect, frame: &Arc<VideoFrame>) -> Result<()> {
+        let stale = self
+            .video_wallpaper
+            .as_ref()
+            .is_none_or(|(w, h, _)| (*w, *h) != (frame.width, frame.height));
+        if stale {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bitmap = unsafe {
+                self.target.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    Some(frame.pixels.as_ptr().cast()),
+                    frame.width * 4,
+                    &props,
+                )?
+            };
+            self.video_wallpaper = Some((frame.width, frame.height, bitmap));
+            self.video_source = Some(frame.clone());
+        } else if !self
+            .video_source
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, frame))
+        {
+            if let Some((_, _, bitmap)) = &self.video_wallpaper {
+                unsafe {
+                    bitmap.CopyFromMemory(
+                        None,
+                        frame.pixels.as_ptr().cast(),
+                        frame.width * 4,
+                    )?;
+                }
+            }
+            self.video_source = Some(frame.clone());
+        }
+        if let Some((_, _, bitmap)) = &self.video_wallpaper {
+            self.draw_cover(bitmap, area, 1.0);
+        }
+        Ok(())
+    }
+
     pub fn wallpaper(
         &mut self,
         area: Rect,
         time: f32,
         kind: Wallpaper,
         video: Option<&Arc<VideoFrame>>,
+        custom_image: Option<&Arc<RgbaImage>>,
     ) -> Result<()> {
         if kind == Wallpaper::Currents {
             self.wallpaper = None;
+            self.custom_image = None;
             if let Some(frame) = video {
-                let stale = self
-                    .currents_video
-                    .as_ref()
-                    .is_none_or(|(w, h, _)| (*w, *h) != (frame.width, frame.height));
-                if stale {
-                    let props = D2D1_BITMAP_PROPERTIES {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                    };
-                    let bitmap = unsafe {
-                        self.target.CreateBitmap(
-                            D2D_SIZE_U {
-                                width: frame.width,
-                                height: frame.height,
-                            },
-                            Some(frame.pixels.as_ptr().cast()),
-                            frame.width * 4,
-                            &props,
-                        )?
-                    };
-                    self.currents_video = Some((frame.width, frame.height, bitmap));
-                    self.currents_source = Some(frame.clone());
-                } else if !self
-                    .currents_source
-                    .as_ref()
-                    .is_some_and(|prev| Arc::ptr_eq(prev, frame))
-                {
-                    if let Some((_, _, bitmap)) = &self.currents_video {
-                        unsafe {
-                            bitmap.CopyFromMemory(
-                                None,
-                                frame.pixels.as_ptr().cast(),
-                                frame.width * 4,
-                            )?;
-                        }
-                    }
-                    self.currents_source = Some(frame.clone());
-                }
-                if let Some((_, _, bitmap)) = &self.currents_video {
-                    self.draw_cover(bitmap, area, 1.0);
-                    return Ok(());
-                }
+                return self.draw_video_frame(area, frame);
             }
             if self.currents_poster.is_none() {
                 let poster =
@@ -444,8 +452,35 @@ impl Painter {
             return Ok(());
         }
 
-        self.currents_video = None;
-        self.currents_source = None;
+        if kind == Wallpaper::Custom {
+            self.wallpaper = None;
+            if let Some(frame) = video {
+                self.custom_image = None;
+                return self.draw_video_frame(area, frame);
+            }
+            self.video_wallpaper = None;
+            self.video_source = None;
+            let Some(image) = custom_image else {
+                self.custom_image = None;
+                return Err(E_FAIL.into());
+            };
+            let cached = self
+                .custom_image
+                .as_ref()
+                .is_some_and(|(prev, _)| Arc::ptr_eq(prev, image));
+            if !cached {
+                let bitmap = self.bitmap(image)?;
+                self.custom_image = Some((image.clone(), bitmap));
+            }
+            if let Some((_, bitmap)) = &self.custom_image {
+                self.draw_cover(bitmap, area, 1.0);
+            }
+            return Ok(());
+        }
+
+        self.video_wallpaper = None;
+        self.video_source = None;
+        self.custom_image = None;
         if self.wallpaper.is_none() {
             let flow = SandFlow::load();
             self.wallpaper = Some(SandWallpaper {

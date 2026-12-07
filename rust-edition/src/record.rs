@@ -19,7 +19,7 @@ fn bass_bump(bass: f32) -> f32 {
 pub fn backdrop(p: &mut Painter, f: &Frame, color: Color) {
     let (w, h) = (f.width, f.height);
     let area = rect(0., 0., w, h);
-    if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame)
+    if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame, f.custom_image)
         .is_ok()
     {
         p.fill(area, DARK, 0.23);

@@ -8,7 +8,7 @@ Run **Ultratone-Setup-<version>.exe** to install the native Rust app into **%LOC
 
 Move the pointer to reveal the Settings shortcut, Record’s player, and any lyrics status message. They fade after five seconds of pointer inactivity. Use **Exit** in Settings to close Ultratone.
 
-Record lets you switch in **Settings** between two animated *Tame Impala* workshop wallpapers: **The Slow Rush** (artwork by Neil Krug with sand flow and pulsing highlights) and **Currents** (looping 3D chrome and wave animation). The frame lighting and center disc share the same bass trigger.
+Record lets you switch in **Settings** between two animated *Tame Impala* workshop wallpapers—**The Slow Rush** (artwork by Neil Krug with sand flow and pulsing highlights) and **Currents** (looping 3D chrome and wave animation)—or choose **Custom** to pick your own picture (PNG, JPEG, WebP, GIF) or looping video (MP4, M4V, MOV, WMV, MKV, WebM, AVI, or animated GIF). The frame lighting and center disc share the same bass trigger.
 
 Ultratone checks GitHub Releases at startup. Open **Settings** to check again or choose **Install update** when it offers a newer build. The app verifies the download checksum, runs the new installer silently, and reopens with your saved settings. To upgrade from an older portable build manually, run the new **Ultratone-Setup-<version>.exe** installer.
 

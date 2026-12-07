@@ -90,6 +90,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         queue_thumbnails: &[],
         wallpaper: Wallpaper::default(),
         wallpaper_frame: None,
+        custom_image: None,
     };
     let mut capture = |frame: &Frame, template| {
         painter.begin([0.022, 0.018, 0.035]);
@@ -232,6 +233,50 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
     assert!(
         frame_diff > 10_000,
         "Currents video frames did not animate ({frame_diff} bytes changed)"
+    );
+    let custom_pic = Arc::new(image::RgbaImage::from_pixel(
+        16,
+        16,
+        image::Rgba([20, 120, 240, 255]),
+    ));
+    let custom_pic_bytes = capture(
+        &Frame {
+            wallpaper: Wallpaper::Custom,
+            custom_image: Some(&custom_pic),
+            ..base
+        },
+        0,
+    );
+    let corner_px =
+        &custom_pic_bytes[((H - 8) * W + (W - 8)) * 4..((H - 8) * W + (W - 8)) * 4 + 4];
+    assert!(
+        corner_px[0] > corner_px[2] + 60,
+        "Custom still wallpaper did not render expected blue tint: {corner_px:?}"
+    );
+    let custom_video_one = capture(
+        &Frame {
+            wallpaper: Wallpaper::Custom,
+            wallpaper_frame: Some(&currents_frames[0]),
+            ..base
+        },
+        0,
+    );
+    let custom_video_two = capture(
+        &Frame {
+            wallpaper: Wallpaper::Custom,
+            wallpaper_frame: Some(&currents_frames[1]),
+            ..base
+        },
+        0,
+    );
+    let custom_video_diff = custom_video_one
+        .iter()
+        .zip(&custom_video_two)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(
+        custom_video_diff > 10_000,
+        "Custom video wallpaper did not animate ({custom_video_diff} bytes changed)"
     );
     let [est_idle, est_fading, est_shown] = [0.0, 0.5, 1.0].map(|overlay_opacity| {
         capture(

@@ -16,23 +16,24 @@ mod wallpaper;
 mod wallpaper_video;
 
 use capture::{Signal, Source};
+use image::RgbaImage;
 use paint::{rect, Font, Painter, Rect, WHITE};
 use playback::{Control, Row, Track};
 use scenes::{Frame, TEMPLATES};
 use serde::{Deserialize, Serialize};
-use wallpaper::Wallpaper;
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use timing::{Lyrics, Position};
+use wallpaper::{CustomKind, CustomWallpaper, Wallpaper};
 use windows::{
     core::{w, Error, Result},
     Win32::{
@@ -47,8 +48,8 @@ use windows::{
         },
         System::{
             Com::{
-                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-                COINIT_APARTMENTTHREADED,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
             },
             LibraryLoader::GetModuleHandleW,
             Threading::{
@@ -59,7 +60,9 @@ use windows::{
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
             Shell::{
+                Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
                 ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, TaskbarList,
+                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::*,
         },
@@ -97,6 +100,7 @@ fn http_agent_with_timeout(seconds: u64) -> ureq::Agent {
 struct Settings {
     template: usize,
     wallpaper: Wallpaper,
+    custom_wallpaper: Option<CustomWallpaper>,
     source: Source,
     hardware: bool,
 }
@@ -106,6 +110,7 @@ impl Default for Settings {
         Self {
             template: 0,
             wallpaper: Wallpaper::default(),
+            custom_wallpaper: None,
             source: Source::Spotify,
             hardware: true,
         }
@@ -117,12 +122,25 @@ impl Default for Settings {
 fn spotify_is_the_default_source_with_saved_choices_preserved() {
     assert_eq!(Settings::default().source, Source::Spotify);
     assert_eq!(Settings::default().wallpaper, Wallpaper::SlowRush);
+    assert_eq!(Settings::default().custom_wallpaper, None);
     let partial: Settings = serde_json::from_str(r#"{"template":5}"#).unwrap();
     assert_eq!(partial.source, Source::Spotify);
     assert_eq!(partial.wallpaper, Wallpaper::SlowRush);
-    let saved: Settings = serde_json::from_str(r#"{"source":"System","wallpaper":"Currents"}"#).unwrap();
+    assert_eq!(partial.custom_wallpaper, None);
+    let saved: Settings = serde_json::from_str(
+        r#"{"source":"System","wallpaper":"Currents","custom_wallpaper":{"file":"custom-1.mp4","name":"loop.mp4","kind":"Video"}}"#,
+    )
+    .unwrap();
     assert_eq!(saved.source, Source::System);
     assert_eq!(saved.wallpaper, Wallpaper::Currents);
+    assert_eq!(
+        saved.custom_wallpaper,
+        Some(CustomWallpaper {
+            file: "custom-1.mp4".into(),
+            name: "loop.mp4".into(),
+            kind: Some(CustomKind::Video),
+        })
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +150,7 @@ enum Action {
     Exit,
     Template(usize),
     Wallpaper(Wallpaper),
+    PickWallpaper,
     Source(Source),
     Hardware,
     Update,
@@ -167,7 +186,9 @@ struct App {
     queue_copy: queue::Queue,
     queue_art: queue_art::Lookup,
     queue_thumbnails: Vec<playback::Thumbnail>,
-    currents: wallpaper_video::Currents,
+    wallpaper_video: wallpaper_video::VideoPlayer,
+    custom_image: Option<Arc<RgbaImage>>,
+    wallpaper_error: Option<String>,
     history: Vec<Row>,
     history_art: Vec<playback::Thumbnail>,
     spotify: Option<spotify::Connector>,
@@ -205,6 +226,35 @@ impl App {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         settings.template = scenes::saved_template(settings.template);
+        let valid_custom = settings
+            .custom_wallpaper
+            .as_ref()
+            .is_some_and(|c| !c.file.is_empty() && !c.file.contains(['/', '\\', '\0']));
+        if !valid_custom {
+            settings.custom_wallpaper = None;
+        }
+        let wallpapers_dir = directory.join("Wallpapers");
+        wallpaper::prune_unused_custom(
+            &wallpapers_dir,
+            settings.custom_wallpaper.as_ref().map(|c| c.file.as_str()),
+        );
+        let (custom_image, wallpaper_error) = match &settings.custom_wallpaper {
+            Some(custom) if custom.kind == Some(CustomKind::Image) => {
+                match wallpaper::load_custom_image(&wallpapers_dir.join(&custom.file)) {
+                    Ok(img) => (Some(Arc::new(img)), None),
+                    Err(err) => (None, Some(err)),
+                }
+            }
+            Some(custom) if custom.kind == Some(CustomKind::Video) => {
+                let path = wallpapers_dir.join(&custom.file);
+                if path.is_file() {
+                    (None, None)
+                } else {
+                    (None, Some("Saved custom video could not be found.".into()))
+                }
+            }
+            _ => (None, None),
+        };
         let source = Arc::new(AtomicU8::new(settings.source as u8));
         let now = Instant::now();
         let published = Arc::new(Mutex::new((Signal::default(), now)));
@@ -218,7 +268,7 @@ impl App {
         playback::start(source.clone(), playback.clone(), commands);
         queue::start(source.clone(), queue.clone());
         let queue_art = queue_art::Lookup::start(directory.join("Queue Art"));
-        let currents = wallpaper_video::Currents::start(directory.join("Wallpapers"));
+        let wallpaper_video = wallpaper_video::VideoPlayer::start(wallpapers_dir);
         let spotify = spotify::Connector::start(source.clone());
         playback::lyric_worker(directory.join("Lyrics"), requests.clone(), send);
         Self {
@@ -241,7 +291,9 @@ impl App {
             queue_copy: queue::Queue::default(),
             queue_art,
             queue_thumbnails: Vec::with_capacity(12),
-            currents,
+            wallpaper_video,
+            custom_image,
+            wallpaper_error,
             history: Vec::with_capacity(20),
             history_art: Vec::with_capacity(20),
             spotify,
@@ -287,6 +339,48 @@ impl App {
         }
     }
 
+    fn video_source(&self) -> wallpaper_video::VideoSource {
+        if self.settings.template != 0 {
+            return wallpaper_video::VideoSource::None;
+        }
+        match self.settings.wallpaper {
+            Wallpaper::Currents => wallpaper_video::VideoSource::Currents,
+            Wallpaper::Custom => match &self.settings.custom_wallpaper {
+                Some(custom) if custom.kind == Some(CustomKind::Video) => {
+                    wallpaper_video::VideoSource::Custom(
+                        self.directory.join("Wallpapers").join(&custom.file),
+                    )
+                }
+                _ => wallpaper_video::VideoSource::None,
+            },
+            Wallpaper::SlowRush => wallpaper_video::VideoSource::None,
+        }
+    }
+
+    fn pick_custom_wallpaper(&mut self) {
+        let picked = unsafe { pick_wallpaper_dialog(self.window, self.taskbar.as_ref()) };
+        if let Some(path) = picked {
+            if let Err(err) = self.install_custom_wallpaper(&path) {
+                self.wallpaper_error = Some(err);
+            }
+        }
+    }
+
+    fn install_custom_wallpaper(&mut self, source: &Path) -> std::result::Result<(), String> {
+        let wallpapers_dir = self.directory.join("Wallpapers");
+        let (custom, decoded_image) = import_custom_wallpaper(&wallpapers_dir, source)?;
+        let dest_name = custom.file.clone();
+        self.custom_image = decoded_image;
+        self.settings.custom_wallpaper = Some(custom);
+        self.settings.wallpaper = Wallpaper::Custom;
+        self.wallpaper_error = None;
+        self.save();
+        let active_video = self.video_source();
+        let _ = self.wallpaper_video.frame(&active_video);
+        wallpaper::prune_unused_custom(&wallpapers_dir, Some(&dest_name));
+        Ok(())
+    }
+
     fn act(&mut self, action: Action) {
         if matches!(action, Action::Source(Source::Spotify)) {
             if let Some(connector) = &self.spotify {
@@ -314,11 +408,23 @@ impl App {
                 self.settings.template = i;
                 self.save();
             }
+            Action::Wallpaper(Wallpaper::Custom) => {
+                if self.settings.custom_wallpaper.is_some() && self.wallpaper_error.is_none() {
+                    if self.settings.wallpaper != Wallpaper::Custom {
+                        self.settings.wallpaper = Wallpaper::Custom;
+                        self.save();
+                    }
+                } else {
+                    self.pick_custom_wallpaper();
+                }
+            }
             Action::Wallpaper(wallpaper) if wallpaper != self.settings.wallpaper => {
                 self.settings.wallpaper = wallpaper;
+                self.wallpaper_error = None;
                 self.save();
             }
             Action::Wallpaper(_) => {}
+            Action::PickWallpaper => self.pick_custom_wallpaper(),
             Action::Hardware => {
                 self.settings.hardware = !self.settings.hardware;
                 self.canvas = None;
@@ -625,9 +731,11 @@ impl App {
         let motion = now.duration_since(self.start).as_secs_f32();
         self.hits.clear();
         let overlay_opacity = overlay_opacity(self.pointer, now);
-        let wallpaper_frame = self.currents.frame(
-            self.settings.template == 0 && self.settings.wallpaper == Wallpaper::Currents,
-        );
+        let video_source = self.video_source();
+        let wallpaper_frame = self.wallpaper_video.frame(&video_source);
+        let custom_image = (self.settings.wallpaper == Wallpaper::Custom)
+            .then_some(self.custom_image.as_ref())
+            .flatten();
         let linked_thumbs = linked.map_or(&[][..], |queue| queue.thumbnails.as_slice());
         let fetched_thumbs = if !sample && self.settings.template == 0 {
             self.queue_art.covers(
@@ -682,6 +790,7 @@ impl App {
             queue_thumbnails,
             wallpaper: self.settings.wallpaper,
             wallpaper_frame: wallpaper_frame.as_ref(),
+            custom_image,
         };
         canvas.begin([0.022, 0.018, 0.035]);
         scenes::draw(canvas, &f, self.settings.template);
@@ -703,6 +812,7 @@ impl App {
                 width,
                 height,
                 &status,
+                self.wallpaper_error.as_deref(),
                 &self.update,
             );
         } else {
@@ -860,12 +970,13 @@ fn option_card(
         WHITE,
         1.0,
     );
-    p.text(
+    p.capped(
         desc,
         Font::Sans,
         14.0 * s,
         box_x + 58.0 * s,
         y + height * 0.71,
+        (bounds.right - box_x - 74.0 * s).max(40.0 * s),
         MUTE,
         0.96,
     );
@@ -878,20 +989,21 @@ fn draw_settings(
     w: f32,
     h: f32,
     status: &str,
+    wallpaper_error: Option<&str>,
     update: &update::State,
 ) {
     let s = (w / 1400.0).min(h / 865.0);
     let left = w * 0.5 - 510.0 * s;
-    let top = h * 0.5 - 287.0 * s;
+    let top = h * 0.5 - 322.0 * s;
     p.fill(rect(0.0, 0.0, w, h), [0.025, 0.020, 0.038], 0.85);
     p.rounded(
-        rect(left, top, 1020.0 * s, 574.0 * s),
+        rect(left, top, 1020.0 * s, 644.0 * s),
         17.0 * s,
         [0.062, 0.048, 0.072],
         0.98,
     );
     p.outline(
-        rect(left, top, 1020.0 * s, 574.0 * s),
+        rect(left, top, 1020.0 * s, 644.0 * s),
         17.0 * s,
         TITLE_COLOR,
         0.43,
@@ -936,7 +1048,7 @@ fn draw_settings(
         TITLE_COLOR,
         1.0,
     );
-    for (i, wallpaper) in Wallpaper::ALL.into_iter().enumerate() {
+    for (i, wallpaper) in Wallpaper::PRESETS.into_iter().enumerate() {
         let bounds = rect(x + i as f32 * 478.0 * s, top + 253.0 * s, 464.0 * s, 58.0 * s);
         option_card(
             p,
@@ -949,19 +1061,51 @@ fn draw_settings(
         );
         hits.push((bounds, Action::Wallpaper(wallpaper)));
     }
+    let custom_bounds = rect(x, top + 323.0 * s, 768.0 * s, 58.0 * s);
+    let custom_desc = if let Some(err) = wallpaper_error {
+        err.to_owned()
+    } else if let Some(custom) = &settings.custom_wallpaper {
+        custom.summary()
+    } else {
+        Wallpaper::Custom.description().to_owned()
+    };
+    option_card(
+        p,
+        custom_bounds,
+        2,
+        Wallpaper::Custom.label(),
+        &custom_desc,
+        s,
+        settings.wallpaper == Wallpaper::Custom,
+    );
+    hits.push((custom_bounds, Action::Wallpaper(Wallpaper::Custom)));
+    let browse = rect(x + 782.0 * s, top + 323.0 * s, 160.0 * s, 58.0 * s);
+    chip(
+        p,
+        browse,
+        if settings.custom_wallpaper.is_some() {
+            "Change…"
+        } else {
+            "Browse…"
+        },
+        s,
+        f32::from(settings.wallpaper == Wallpaper::Custom && settings.custom_wallpaper.is_none()),
+    );
+    hits.push((browse, Action::PickWallpaper));
+
     p.text(
         "AUDIO SOURCE",
         Font::Mono,
         15.0 * s,
         x,
-        top + 337.0 * s,
+        top + 407.0 * s,
         TITLE_COLOR,
         1.0,
     );
     for (i, source) in Source::ALL.into_iter().enumerate() {
         let bounds = rect(
             x + i as f32 * 158.0 * s,
-            top + 362.0 * s,
+            top + 432.0 * s,
             152.0 * s,
             45.0 * s,
         );
@@ -991,16 +1135,16 @@ fn draw_settings(
         Font::Sans,
         14.0 * s,
         x,
-        top + 431.0 * s,
+        top + 501.0 * s,
         940.0 * s,
         MUTE,
         0.90,
     );
     p.line(
         x,
-        top + 462.0 * s,
+        top + 532.0 * s,
         left + 982.0 * s,
-        top + 462.0 * s,
+        top + 532.0 * s,
         1.0,
         MUTE,
         0.23,
@@ -1010,7 +1154,7 @@ fn draw_settings(
         Font::Bold,
         20.0 * s,
         x,
-        top + 503.0 * s,
+        top + 573.0 * s,
         WHITE,
         1.0,
     );
@@ -1026,11 +1170,11 @@ fn draw_settings(
         Font::Sans,
         14.0 * s,
         x,
-        top + 535.0 * s,
+        top + 605.0 * s,
         MUTE,
         0.92,
     );
-    let gpu = rect(left + 882.0 * s, top + 490.0 * s, 100.0 * s, 48.0 * s);
+    let gpu = rect(left + 882.0 * s, top + 560.0 * s, 100.0 * s, 48.0 * s);
     chip(
         p,
         gpu,
@@ -1039,7 +1183,7 @@ fn draw_settings(
         f32::from(settings.hardware),
     );
     hits.push((gpu, Action::Hardware));
-    let button = rect(left + 666.0 * s, top + 490.0 * s, 186.0 * s, 48.0 * s);
+    let button = rect(left + 666.0 * s, top + 560.0 * s, 186.0 * s, 48.0 * s);
     chip(
         p,
         button,
@@ -1052,7 +1196,7 @@ fn draw_settings(
         Font::Sans,
         12.0 * s,
         left + 620.0 * s,
-        top + 555.0 * s,
+        top + 625.0 * s,
         362.0 * s,
         MUTE,
         0.90,
@@ -1060,6 +1204,150 @@ fn draw_settings(
     if !update.busy() {
         hits.push((button, Action::Update));
     }
+}
+
+unsafe fn pick_wallpaper_dialog(window: HWND, taskbar: Option<&ITaskbarList2>) -> Option<PathBuf> {
+    if let Some(tb) = taskbar {
+        let _ = tb.MarkFullscreenWindow(window, false);
+    }
+    let _ = SetWindowPos(
+        window,
+        Some(HWND_NOTOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+    let picked = (|| -> Result<PathBuf> {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dialog.GetOptions()?;
+        dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+        dialog.SetTitle(w!("Choose custom wallpaper"))?;
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: w!("Pictures & Videos"),
+                pszSpec: w!(
+                    "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.m4v;*.mov;*.wmv;*.mkv;*.webm;*.avi"
+                ),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("Pictures"),
+                pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp;*.gif"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("Videos"),
+                pszSpec: w!("*.mp4;*.m4v;*.mov;*.wmv;*.mkv;*.webm;*.avi;*.gif"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Files"),
+                pszSpec: w!("*.*"),
+            },
+        ];
+        dialog.SetFileTypes(&filters)?;
+        dialog.SetFileTypeIndex(1)?;
+        dialog.Show(Some(window))?;
+        let item: IShellItem = dialog.GetResult()?;
+        let wide = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = wide.to_string()?;
+        CoTaskMemFree(Some(wide.0.cast()));
+        Ok(PathBuf::from(path))
+    })()
+    .ok();
+    if let Some(tb) = taskbar {
+        let _ = tb.MarkFullscreenWindow(window, true);
+    }
+    let _ = SetWindowPos(
+        window,
+        Some(HWND_TOPMOST),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE,
+    );
+    let _ = SetForegroundWindow(window);
+    let _ = InvalidateRect(Some(window), None, false);
+    picked
+}
+
+fn import_custom_wallpaper(
+    wallpapers_dir: &Path,
+    source: &Path,
+) -> std::result::Result<(CustomWallpaper, Option<Arc<RgbaImage>>), String> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let meta = fs::metadata(source).map_err(|_| "Could not read that wallpaper file.".to_owned())?;
+    if meta.len() == 0 {
+        return Err("The selected wallpaper file is empty.".into());
+    }
+    let ext = wallpaper::extension_lower(source);
+    let name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom wallpaper")
+        .to_owned();
+
+    let (kind, decoded_image) = if ext == "gif" {
+        if meta.len() > wallpaper::MAX_CUSTOM_IMAGE_BYTES {
+            return Err("Choose a GIF smaller than 64 MB.".into());
+        }
+        if wallpaper_video::is_animated_gif(source)? {
+            (CustomKind::Video, None)
+        } else {
+            (
+                CustomKind::Image,
+                Some(Arc::new(wallpaper::load_custom_image(source)?)),
+            )
+        }
+    } else if wallpaper::is_image_ext(&ext) {
+        (
+            CustomKind::Image,
+            Some(Arc::new(wallpaper::load_custom_image(source)?)),
+        )
+    } else if wallpaper::is_video_ext(&ext) {
+        if meta.len() > wallpaper::MAX_CUSTOM_VIDEO_BYTES {
+            return Err("Choose a video smaller than 512 MB.".into());
+        }
+        wallpaper_video::probe_video(source)?;
+        (CustomKind::Video, None)
+    } else if let Ok(img) = wallpaper::load_custom_image(source) {
+        (CustomKind::Image, Some(Arc::new(img)))
+    } else {
+        if meta.len() > wallpaper::MAX_CUSTOM_VIDEO_BYTES {
+            return Err("Choose a video smaller than 512 MB.".into());
+        }
+        wallpaper_video::probe_video(source)?;
+        (CustomKind::Video, None)
+    };
+
+    fs::create_dir_all(wallpapers_dir)
+        .map_err(|e| format!("Could not prepare Wallpapers folder: {e}"))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let suffix = if ext.is_empty() { "dat" } else { ext.as_str() };
+    let dest_name = format!("custom-{stamp}-{}-{seq}.{suffix}", std::process::id());
+    let dest_path = wallpapers_dir.join(&dest_name);
+    let temp_path = wallpapers_dir.join(format!("{dest_name}.tmp"));
+    fs::copy(source, &temp_path).map_err(|e| format!("Could not copy wallpaper file: {e}"))?;
+    if let Err(e) = fs::rename(&temp_path, &dest_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("Could not save wallpaper file: {e}"));
+    }
+
+    Ok((
+        CustomWallpaper {
+            file: dest_name,
+            name,
+            kind: Some(kind),
+        },
+        decoded_image,
+    ))
 }
 
 fn monitor() -> RECT {
@@ -1445,6 +1733,7 @@ mod tests {
             W as f32,
             H as f32,
             "",
+            None,
             &update,
         );
         painter.end().unwrap();
@@ -1464,6 +1753,12 @@ mod tests {
         assert!(hits
             .iter()
             .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::Currents))));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::Custom))));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::PickWallpaper)));
         for source in Source::ALL {
             assert!(hits
                 .iter()
@@ -1501,5 +1796,47 @@ mod tests {
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
         }
+    }
+
+    #[test]
+    fn custom_wallpaper_installs_picture_and_looping_video() {
+        let root = std::env::temp_dir().join(format!(
+            "ultratone-custom-wp-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let wallpapers_dir = root.join("Wallpapers");
+        fs::create_dir_all(&root).unwrap();
+
+        let src_png = root.join("bg.png");
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 80, 40, 255]));
+        img.save(&src_png).unwrap();
+
+        let src_mp4 = root.join("loop.mp4");
+        fs::write(&src_mp4, include_bytes!("../assets/currents.mp4")).unwrap();
+
+        let empty_file = root.join("empty.png");
+        fs::write(&empty_file, []).unwrap();
+
+        let (pic, decoded) = import_custom_wallpaper(&wallpapers_dir, &src_png).unwrap();
+        assert_eq!(pic.kind, Some(CustomKind::Image));
+        assert_eq!(pic.name, "bg.png");
+        assert!(decoded.is_some());
+        assert!(wallpapers_dir.join(&pic.file).is_file());
+
+        let (vid, decoded) = import_custom_wallpaper(&wallpapers_dir, &src_mp4).unwrap();
+        assert_eq!(vid.kind, Some(CustomKind::Video));
+        assert_eq!(vid.name, "loop.mp4");
+        assert!(decoded.is_none());
+        assert_ne!(pic.file, vid.file);
+        assert!(wallpapers_dir.join(&vid.file).is_file());
+
+        wallpaper::prune_unused_custom(&wallpapers_dir, Some(&vid.file));
+        assert!(!wallpapers_dir.join(&pic.file).exists());
+        assert!(wallpapers_dir.join(&vid.file).exists());
+
+        assert!(import_custom_wallpaper(&wallpapers_dir, &empty_file).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

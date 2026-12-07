@@ -1,20 +1,23 @@
-use image::{Rgba, RgbaImage};
+use image::{imageops::FilterType, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Wallpaper {
     #[default]
     SlowRush,
     Currents,
+    Custom,
 }
 
 impl Wallpaper {
-    pub const ALL: [Self; 2] = [Self::SlowRush, Self::Currents];
+    pub const PRESETS: [Self; 2] = [Self::SlowRush, Self::Currents];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SlowRush => "The Slow Rush",
             Self::Currents => "Currents",
+            Self::Custom => "Custom",
         }
     }
 
@@ -22,6 +25,90 @@ impl Wallpaper {
         match self {
             Self::SlowRush => "Animated sand flow and pulsing light",
             Self::Currents => "Looping chrome sphere and wave field",
+            Self::Custom => "Choose a picture or looping video",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustomKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomWallpaper {
+    pub file: String,
+    pub name: String,
+    pub kind: Option<CustomKind>,
+}
+
+impl CustomWallpaper {
+    pub fn summary(&self) -> String {
+        let name = if self.name.is_empty() {
+            "Selected media"
+        } else {
+            self.name.as_str()
+        };
+        match self.kind {
+            Some(CustomKind::Image) => format!("Picture · {name}"),
+            Some(CustomKind::Video) => format!("Looping video · {name}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
+pub const MAX_CUSTOM_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CUSTOM_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+}
+
+pub fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "m4v" | "mov" | "wmv" | "mkv" | "webm" | "avi")
+}
+
+pub fn load_custom_image(path: &Path) -> Result<RgbaImage, String> {
+    let meta = fs::metadata(path).map_err(|_| "Could not read that wallpaper file.".to_owned())?;
+    if meta.len() == 0 || meta.len() > MAX_CUSTOM_IMAGE_BYTES {
+        return Err("Choose a picture smaller than 64 MB.".into());
+    }
+    let bytes = fs::read(path).map_err(|_| "Could not read that picture.".to_owned())?;
+    let decoded = image::load_from_memory(&bytes)
+        .map_err(|_| "Could not decode that image format.".to_owned())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err("The selected image is empty.".into());
+    }
+    const MAX_W: u32 = 3840;
+    const MAX_H: u32 = 2160;
+    Ok(if w > MAX_W || h > MAX_H {
+        decoded.resize(MAX_W, MAX_H, FilterType::Triangle).into_rgba8()
+    } else {
+        decoded.into_rgba8()
+    })
+}
+
+pub fn prune_unused_custom(directory: &Path, keep_file: Option<&str>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("custom-") && keep_file != Some(name) {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -193,5 +280,36 @@ mod tests {
         assert!(scene.update(10.5));
         assert!(scene.frame == original);
         assert!(sun_pulse(1.3) > sun_pulse(3.9));
+    }
+
+    #[test]
+    fn custom_image_loading_and_pruning() {
+        let root =
+            std::env::temp_dir().join(format!("ultratone-wallpaper-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let small = root.join("custom-1.png");
+        RgbaImage::from_pixel(32, 16, Rgba([10, 40, 220, 255]))
+            .save(&small)
+            .unwrap();
+        let loaded = load_custom_image(&small).unwrap();
+        assert_eq!(loaded.dimensions(), (32, 16));
+
+        let big = root.join("custom-2.png");
+        RgbaImage::from_pixel(4200, 100, Rgba([90, 90, 90, 255]))
+            .save(&big)
+            .unwrap();
+        let scaled = load_custom_image(&big).unwrap();
+        assert!(scaled.width() <= 3840 && scaled.height() <= 2160);
+
+        let keep_unrelated = root.join("currents-123.mp4");
+        fs::write(&keep_unrelated, b"keep").unwrap();
+        prune_unused_custom(&root, Some("custom-2.png"));
+        assert!(!small.exists());
+        assert!(big.exists());
+        assert!(keep_unrelated.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

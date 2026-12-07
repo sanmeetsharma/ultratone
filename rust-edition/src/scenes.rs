@@ -6,6 +6,7 @@ use crate::{
     wallpaper::Wallpaper,
     wallpaper_video::VideoFrame,
 };
+use image::RgbaImage;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub struct Frame<'a> {
     pub queue_thumbnails: &'a [crate::playback::Thumbnail],
     pub wallpaper: Wallpaper,
     pub wallpaper_frame: Option<&'a Arc<VideoFrame>>,
+    pub custom_image: Option<&'a Arc<RgbaImage>>,
 }
 
 impl Frame<'_> {
