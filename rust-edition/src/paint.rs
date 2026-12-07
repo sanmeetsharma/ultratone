@@ -1,0 +1,874 @@
+use crate::{
+    playback::Artwork,
+    wallpaper::{sun_pulse, SandFlow},
+};
+use image::RgbaImage;
+use std::{collections::HashMap, sync::Arc};
+use windows::{
+    core::{w, Interface, Result, PCWSTR},
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        },
+    },
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub type Rect = D2D_RECT_F;
+pub type Color = [f32; 3];
+pub const WHITE: Color = [0.98, 0.97, 1.0];
+pub const INK: Color = [0.055, 0.047, 0.052];
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+pub fn point(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
+pub fn identity() -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: 0.0,
+        M32: 0.0,
+    }
+}
+pub fn blend(a: Color, b: Color, t: f32) -> Color {
+    std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
+}
+fn rgba(c: Color, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c[0],
+        g: c[1],
+        b: c[2],
+        a: a.clamp(0.0, 1.0),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Font {
+    Sans,
+    Bold,
+    Heavy,
+    Mono,
+    Serif,
+}
+
+impl Font {
+    fn props(self) -> (PCWSTR, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
+        match self {
+            Self::Sans => (
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            ),
+            Self::Bold => (
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+            ),
+            Self::Heavy => (
+                w!("Segoe UI"),
+                DWRITE_FONT_WEIGHT_BLACK,
+                DWRITE_FONT_STYLE_NORMAL,
+            ),
+            Self::Mono => (
+                w!("Consolas"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            ),
+            Self::Serif => (
+                w!("Georgia"),
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_ITALIC,
+            ),
+        }
+    }
+}
+
+type Label = (IDWriteTextLayout, f32, f32);
+
+struct Wallpaper {
+    base: ID2D1Bitmap,
+    highlights: ID2D1Bitmap,
+    sand: ID2D1Bitmap,
+    flow: SandFlow,
+}
+
+pub enum Art {
+    Still,
+    Glass,
+}
+
+pub struct Painter {
+    pub target: ID2D1RenderTarget,
+    window_target: Option<ID2D1HwndRenderTarget>,
+    pub hardware: bool,
+    fonts: IDWriteFactory,
+    brush: ID2D1SolidColorBrush,
+    rounded_stroke: Option<ID2D1StrokeStyle>,
+    perimeter: Option<([u8; 3], u32, ID2D1Bitmap)>,
+    wallpaper: Option<Wallpaper>,
+    brand: Option<ID2D1Bitmap>,
+    thumbnails: Vec<(Arc<RgbaImage>, ID2D1Bitmap)>,
+    glows: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
+    formats: HashMap<Font, IDWriteTextFormat>,
+    labels: HashMap<(Font, String), Label>,
+    outlines: HashMap<(Font, char), ID2D1PathGeometry>,
+    disc_brush: Option<ID2D1BitmapBrush>,
+    artwork: Option<Arc<Artwork>>,
+    cover: Option<ID2D1Bitmap>,
+    glass: Option<ID2D1Bitmap>,
+}
+
+impl Painter {
+    pub fn new(window: HWND, width: u32, height: u32, accelerated: bool) -> Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let hwnd = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: window,
+                pixelSize: D2D_SIZE_U { width, height },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let props = |r#type| D2D1_RENDER_TARGET_PROPERTIES {
+                r#type,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let gpu = accelerated
+                .then(|| {
+                    factory
+                        .CreateHwndRenderTarget(&props(D2D1_RENDER_TARGET_TYPE_HARDWARE), &hwnd)
+                        .ok()
+                })
+                .flatten();
+            let hardware = gpu.is_some();
+            let target = match gpu {
+                Some(target) => target,
+                None => factory
+                    .CreateHwndRenderTarget(&props(D2D1_RENDER_TARGET_TYPE_SOFTWARE), &hwnd)?,
+            };
+            Self::from_target(target.cast()?, hardware)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_dc(
+        dc: windows::Win32::Graphics::Gdi::HDC,
+        area: &windows::Win32::Foundation::RECT,
+    ) -> Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+                ..Default::default()
+            })?;
+            target.BindDC(dc, area)?;
+            Self::from_target(target.cast()?, false)
+        }
+    }
+
+    fn from_target(target: ID2D1RenderTarget, hardware: bool) -> Result<Self> {
+        unsafe {
+            let fonts = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let brush = target.CreateSolidColorBrush(&rgba(WHITE, 1.0), None)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok(Self {
+                window_target: target.cast().ok(),
+                hardware,
+                fonts,
+                brush,
+                rounded_stroke: target.GetFactory().ok().and_then(|factory| {
+                    factory
+                        .CreateStrokeStyle(
+                            &D2D1_STROKE_STYLE_PROPERTIES {
+                                startCap: D2D1_CAP_STYLE_ROUND,
+                                endCap: D2D1_CAP_STYLE_ROUND,
+                                miterLimit: 10.0,
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .ok()
+                }),
+                perimeter: None,
+                wallpaper: None,
+                brand: None,
+                thumbnails: Vec::new(),
+                target,
+                glows: HashMap::new(),
+                formats: HashMap::new(),
+                labels: HashMap::new(),
+                outlines: HashMap::new(),
+                disc_brush: None,
+                artwork: None,
+                cover: None,
+                glass: None,
+            })
+        }
+    }
+
+    pub fn begin(&self, color: Color) {
+        unsafe {
+            self.target.BeginDraw();
+            self.target.SetTransform(&identity());
+            self.target.Clear(Some(&rgba(color, 1.0)));
+        }
+    }
+    pub fn end(&self) -> Result<()> {
+        unsafe {
+            self.target.EndDraw(None, None)?;
+            if let Some(window) = &self.window_target {
+                let _ = window.CheckWindowState();
+            }
+            Ok(())
+        }
+    }
+
+    pub fn opacity_group(&mut self, area: Rect, opacity: f32, draw: impl FnOnce(&mut Self)) {
+        if opacity <= 0.0 {
+            return;
+        }
+        if opacity >= 1.0 {
+            draw(self);
+            return;
+        }
+        let layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: area,
+            maskTransform: identity(),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            opacity,
+            ..Default::default()
+        };
+        unsafe {
+            self.target.PushLayer(&layer, None::<&ID2D1Layer>);
+        }
+        draw(self);
+        unsafe {
+            self.target.PopLayer();
+        }
+    }
+
+    pub fn occluded(&self) -> bool {
+        self.window_target.as_ref().is_some_and(|target| unsafe {
+            target
+                .CheckWindowState()
+                .contains(D2D1_WINDOW_STATE_OCCLUDED)
+        })
+    }
+
+    pub fn line(
+        &self,
+        x: f32,
+        y: f32,
+        end_x: f32,
+        end_y: f32,
+        width: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target
+                .DrawLine(point(x, y), point(end_x, end_y), &self.brush, width, None);
+        }
+    }
+
+    pub fn spectrum(
+        &self,
+        x: f32,
+        y: f32,
+        segments: &[(f32, f32, f32)],
+        inner: f32,
+        width: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            for &(cos, sin, length) in segments {
+                let outer = inner + length;
+                self.target.DrawLine(
+                    point(x + inner * cos, y + inner * sin),
+                    point(x + outer * cos, y + outer * sin),
+                    &self.brush,
+                    width,
+                    self.rounded_stroke.as_ref(),
+                );
+            }
+        }
+    }
+
+    pub fn perimeter(&mut self, width: f32, height: f32, color: Color, alpha: f32) {
+        let key = color.map(|v| (v * 255.0).round() as u8);
+        let aspect = (width / height * 1000.).round() as u32;
+        if self
+            .perimeter
+            .as_ref()
+            .is_none_or(|(rgb, ratio, _)| *rgb != key || *ratio != aspect)
+        {
+            let short = width.min(height);
+            let (w, h) = (
+                (width / short * 160.).round().clamp(1., 768.) as u32,
+                (height / short * 160.).round().clamp(1., 768.) as u32,
+            );
+            let fade = |d: f32| {
+                let shoulder = (1.0 - d / 0.13).max(0.0);
+                let rim = (1.0 - d / 0.031).max(0.0);
+                0.58 * shoulder.powi(3) + 0.42 * rim
+            };
+            let image = RgbaImage::from_fn(w, h, |x, y| {
+                let dx = x.min(w - 1 - x) as f32 * width / (w - 1).max(1) as f32 / short;
+                let dy = y.min(h - 1 - y) as f32 * height / (h - 1).max(1) as f32 / short;
+                let a = 1.0 - (1.0 - fade(dx)) * (1.0 - fade(dy));
+                image::Rgba([key[0], key[1], key[2], (255. * a).round() as u8])
+            });
+            self.perimeter = self.bitmap(&image).ok().map(|bmp| (key, aspect, bmp));
+        }
+        if let Some((_, _, bitmap)) = &self.perimeter {
+            unsafe {
+                self.target.DrawBitmap(
+                    bitmap,
+                    Some(&rect(0., 0., width, height)),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn brand(&mut self, area: Rect) {
+        if self.brand.is_none() {
+            let image = image::load_from_memory(include_bytes!("../assets/ultratone.png"))
+                .expect("valid bundled Ultratone mark")
+                .into_rgba8();
+            self.brand = self.bitmap(&image).ok();
+        }
+        if let Some(bitmap) = &self.brand {
+            self.draw_cover(bitmap, area, 1.0);
+        }
+    }
+
+    pub fn wallpaper(&mut self, area: Rect, time: f32) -> Result<()> {
+        if self.wallpaper.is_none() {
+            let flow = SandFlow::load();
+            self.wallpaper = Some(Wallpaper {
+                base: self.bitmap(&flow.base)?,
+                highlights: self.bitmap(&flow.highlights)?,
+                sand: self.bitmap(&flow.frame)?,
+                flow,
+            });
+        }
+        let wallpaper = self.wallpaper.as_mut().unwrap();
+        unsafe {
+            if wallpaper.flow.update(time) {
+                let frame = &wallpaper.flow.frame;
+                wallpaper.sand.CopyFromMemory(
+                    None,
+                    frame.as_raw().as_ptr().cast(),
+                    frame.width() * 4,
+                )?;
+            }
+            let size = wallpaper.base.GetSize();
+            let (w, h) = (area.right - area.left, area.bottom - area.top);
+            let cover = (w / size.width).max(h / size.height);
+            let (width, height) = (cover * size.width, cover * size.height);
+            let (x, y) = (area.left + (w - width) * 0.5, area.top + (h - height) * 0.5);
+            let full = rect(x, y, width, height);
+            let top = height * wallpaper.flow.top;
+            let sand = rect(x, y + top, width, height - top);
+            self.target
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            for (bitmap, bounds, opacity) in [
+                (&wallpaper.base, full, 1.0),
+                (&wallpaper.sand, sand, 1.0),
+                (&wallpaper.highlights, full, sun_pulse(time)),
+            ] {
+                self.target.DrawBitmap(
+                    bitmap,
+                    Some(&bounds),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            self.target.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
+    pub fn thumbnail(&mut self, image: &Arc<RgbaImage>, area: Rect) -> bool {
+        if self.thumbnails.len() >= 40 {
+            self.thumbnails.clear();
+        }
+        let i = self
+            .thumbnails
+            .iter()
+            .position(|(cached, _)| Arc::ptr_eq(image, cached));
+        let i = if let Some(i) = i {
+            i
+        } else if let Ok(bmp) = self.bitmap(image) {
+            self.thumbnails.push((image.clone(), bmp));
+            self.thumbnails.len() - 1
+        } else {
+            return false;
+        };
+        self.draw_cover(&self.thumbnails[i].1, area, 1.0);
+        true
+    }
+    pub fn fill(&self, bounds: Rect, color: Color, alpha: f32) {
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.FillRectangle(&bounds, &self.brush);
+        }
+    }
+    pub fn rounded(&self, bounds: Rect, radius: f32, color: Color, alpha: f32) {
+        let shape = D2D1_ROUNDED_RECT {
+            rect: bounds,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.FillRoundedRectangle(&shape, &self.brush);
+        }
+    }
+    pub fn outline(&self, bounds: Rect, radius: f32, color: Color, alpha: f32) {
+        let shape = D2D1_ROUNDED_RECT {
+            rect: bounds,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target
+                .DrawRoundedRectangle(&shape, &self.brush, 1.0, None);
+        }
+    }
+    pub fn circle(&self, x: f32, y: f32, r: f32, color: Color, alpha: f32) {
+        let ellipse = D2D1_ELLIPSE {
+            point: point(x, y),
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.FillEllipse(&ellipse, &self.brush);
+        }
+    }
+    pub fn ring(&self, x: f32, y: f32, r: f32, width: f32, color: Color, alpha: f32) {
+        let ellipse = D2D1_ELLIPSE {
+            point: point(x, y),
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.DrawEllipse(&ellipse, &self.brush, width, None);
+        }
+    }
+    pub fn glow(&mut self, x: f32, y: f32, rx: f32, ry: f32, color: Color, alpha: f32) {
+        let key = color.map(|n| (n.clamp(0.0, 1.0) * 255.0).round() as u8);
+        if self.glows.len() > 24 {
+            self.glows.clear();
+        }
+        unsafe {
+            if !self.glows.contains_key(&key) {
+                let stops =
+                    [(0.0, 1.0), (0.24, 0.61), (0.57, 0.19), (1.0, 0.0)].map(|(position, a)| {
+                        D2D1_GRADIENT_STOP {
+                            position,
+                            color: rgba(color, a),
+                        }
+                    });
+                if let Ok(stops) = self.target.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_GAMMA_1_0,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: point(x, y),
+                        gradientOriginOffset: point(0.0, 0.0),
+                        radiusX: rx,
+                        radiusY: ry,
+                    };
+                    if let Ok(brush) = self.target.CreateRadialGradientBrush(&props, None, &stops) {
+                        self.glows.insert(key, brush);
+                    }
+                }
+            }
+            if let Some(brush) = self.glows.get(&key) {
+                brush.SetCenter(point(x, y));
+                brush.SetRadiusX(rx);
+                brush.SetRadiusY(ry);
+                brush.SetOpacity(alpha.clamp(0.0, 1.0));
+                let ellipse = D2D1_ELLIPSE {
+                    point: point(x, y),
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                self.target.FillEllipse(&ellipse, brush);
+            }
+        }
+    }
+
+    fn layout(&mut self, text: &str, font: Font) -> Option<Label> {
+        let key = (font, text.to_owned());
+        if let Some(label) = self.labels.get(&key) {
+            return Some(label.clone());
+        }
+        if self.labels.len() >= 720 {
+            self.labels.clear();
+        }
+        unsafe {
+            let format = if let Some(format) = self.formats.get(&font) {
+                format.clone()
+            } else {
+                let (family, weight, style) = font.props();
+                let format = self
+                    .fonts
+                    .CreateTextFormat(
+                        family,
+                        None,
+                        weight,
+                        style,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        48.0,
+                        w!("en-US"),
+                    )
+                    .ok()?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+                self.formats.insert(font, format.clone());
+                format
+            };
+            let utf16: Vec<_> = text.encode_utf16().collect();
+            let layout = self
+                .fonts
+                .CreateTextLayout(&utf16, &format, 14000.0, 144.0)
+                .ok()?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            let label = (
+                layout,
+                metrics.widthIncludingTrailingWhitespace,
+                metrics.height,
+            );
+            self.labels.insert(key, label.clone());
+            Some(label)
+        }
+    }
+
+    pub fn width(&mut self, text: &str, font: Font, size: f32) -> f32 {
+        self.layout(text, font)
+            .map_or(0.0, |label| label.1 * size / 48.0)
+    }
+    pub fn text(
+        &mut self,
+        text: &str,
+        font: Font,
+        size: f32,
+        x: f32,
+        y: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        let Some((layout, _, height)) = self.layout(text, font) else {
+            return;
+        };
+        let s = size / 48.0;
+        let matrix = Matrix3x2 {
+            M11: s,
+            M22: s,
+            M31: x,
+            M32: y - height * s * 0.50,
+            ..identity()
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.SetTransform(&matrix);
+            self.target.DrawTextLayout(
+                point(0.0, 0.0),
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+            );
+            self.target.SetTransform(&identity());
+        }
+    }
+    pub fn center(
+        &mut self,
+        text: &str,
+        font: Font,
+        size: f32,
+        x: f32,
+        y: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        let width = self.width(text, font, size);
+        self.text(text, font, size, x - width / 2.0, y, color, alpha);
+    }
+
+    fn letter_path(&mut self, font: Font, letter: char) -> Option<ID2D1PathGeometry> {
+        let key = (font, letter);
+        if let Some(path) = self.outlines.get(&key) {
+            return Some(path.clone());
+        }
+        let (family, weight, style) = font.props();
+        unsafe {
+            let mut system = None;
+            self.fonts
+                .GetSystemFontCollection(&mut system, false)
+                .ok()?;
+            let system = system?;
+            let mut index = 0;
+            let mut exists = windows::core::BOOL::default();
+            system
+                .FindFamilyName(family, &mut index, &mut exists)
+                .ok()?;
+            if !exists.as_bool() {
+                return None;
+            }
+            let face = system
+                .GetFontFamily(index)
+                .ok()?
+                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
+                .ok()?
+                .CreateFontFace()
+                .ok()?;
+            let mut glyph = 0;
+            face.GetGlyphIndices(&(letter as u32), 1, &mut glyph).ok()?;
+            let path = self.target.GetFactory().ok()?.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            face.GetGlyphRunOutline(48.0, &glyph, None, None, 1, false, false, &sink)
+                .ok()?;
+            sink.Close().ok()?;
+            self.outlines.insert(key, path.clone());
+            Some(path)
+        }
+    }
+
+    pub fn outlined_letter(
+        &mut self,
+        text: &str,
+        font: Font,
+        size: f32,
+        x: f32,
+        y: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        let Some(path) = text
+            .chars()
+            .next()
+            .and_then(|letter| self.letter_path(font, letter))
+        else {
+            self.text(text, font, size, x, y, color, alpha);
+            return;
+        };
+        let Some((layout, _, height)) = self.layout(text, font) else {
+            return;
+        };
+        let mut metrics = [DWRITE_LINE_METRICS::default()];
+        let mut count = 0;
+        unsafe {
+            if layout
+                .GetLineMetrics(Some(&mut metrics), &mut count)
+                .is_err()
+            {
+                return;
+            }
+            let scale = size / 48.0;
+            self.target.SetTransform(&Matrix3x2 {
+                M11: scale,
+                M22: scale,
+                M31: x,
+                M32: y + (metrics[0].baseline - height * 0.5) * scale,
+                ..identity()
+            });
+            for (tone, width) in [(color, 4.5), (INK, 2.8), (color, 1.0)] {
+                self.brush.SetColor(&rgba(tone, alpha));
+                self.target
+                    .DrawGeometry(&path, &self.brush, width, self.rounded_stroke.as_ref());
+            }
+            self.target.SetTransform(&identity());
+        }
+    }
+    pub fn capped(
+        &mut self,
+        text: &str,
+        font: Font,
+        size: f32,
+        x: f32,
+        y: f32,
+        width: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        let clipping = rect(x, y - size, width, size * 2.0);
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&clipping, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        self.text(text, font, size, x, y, color, alpha);
+        unsafe {
+            self.target.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn ellipsized(
+        &mut self,
+        text: &str,
+        font: Font,
+        size: f32,
+        x: f32,
+        y: f32,
+        width: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        let measured = self.width(text, font, size);
+        if measured <= width {
+            self.text(text, font, size, x, y, color, alpha);
+            return;
+        }
+        let ends: Vec<_> = text.char_indices().map(|(index, _)| index).collect();
+        let mut clipped = String::new();
+        let count = ends.partition_point(|&end| {
+            clipped.clear();
+            clipped.push_str(text[..end].trim_end());
+            clipped.push('…');
+            self.width(&clipped, font, size) <= width
+        });
+        if let Some(&end) = count.checked_sub(1).and_then(|i| ends.get(i)) {
+            clipped.clear();
+            clipped.push_str(text[..end].trim_end());
+            clipped.push('…');
+            self.text(&clipped, font, size, x, y, color, alpha);
+        }
+    }
+
+    fn bitmap(&self, art: &RgbaImage) -> Result<ID2D1Bitmap> {
+        let mut pixels = art.as_raw().clone();
+        for chunk in pixels.chunks_exact_mut(4) {
+            let alpha = chunk[3] as u16;
+            chunk.swap(0, 2);
+            for channel in &mut chunk[..3] {
+                *channel = ((*channel as u16 * alpha + 127) / 255) as u8;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            self.target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: art.width(),
+                    height: art.height(),
+                },
+                Some(pixels.as_ptr().cast()),
+                art.width() * 4,
+                &props,
+            )
+        }
+    }
+    pub fn prepare_art(&mut self, art: Option<&Arc<Artwork>>) {
+        match (&self.artwork, art) {
+            (None, None) => return,
+            (Some(from), Some(to)) if Arc::ptr_eq(from, to) => return,
+            _ => {}
+        }
+        self.artwork = art.cloned();
+        self.cover = art.and_then(|art| self.bitmap(&art.still).ok());
+        self.disc_brush = self
+            .cover
+            .as_ref()
+            .and_then(|bitmap| unsafe { self.target.CreateBitmapBrush(bitmap, None, None).ok() });
+        self.glass = art.and_then(|art| self.bitmap(&art.glass).ok());
+    }
+    pub fn has_art(&self) -> bool {
+        self.cover.is_some()
+    }
+
+    pub fn image(&mut self, art: Art, area: Rect, opacity: f32) {
+        let bitmap = match art {
+            Art::Still => self.cover.as_ref(),
+            Art::Glass => self.glass.as_ref(),
+        };
+        if let Some(bitmap) = bitmap {
+            self.draw_cover(bitmap, area, opacity);
+        }
+    }
+
+    fn draw_cover(&self, bitmap: &ID2D1Bitmap, area: Rect, opacity: f32) {
+        unsafe {
+            let size = bitmap.GetSize();
+            let width = area.right - area.left;
+            let height = area.bottom - area.top;
+            let scale = (width / size.width).max(height / size.height);
+            let cropped = rect(
+                (size.width - width / scale) * 0.5,
+                (size.height - height / scale) * 0.5,
+                width / scale,
+                height / scale,
+            );
+            self.target.DrawBitmap(
+                bitmap,
+                Some(&area),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&cropped),
+            );
+        }
+    }
+    pub fn disc(&self, x: f32, y: f32, r: f32, angle: f32) {
+        let (Some(brush), Some(bitmap)) = (&self.disc_brush, &self.cover) else {
+            return;
+        };
+        unsafe {
+            let size = bitmap.GetSize();
+            let scale = 2. * r / size.width.min(size.height);
+            let (sin, cos) = angle.sin_cos();
+            let (c, s) = (cos * scale, sin * scale);
+            brush.SetTransform(&Matrix3x2 {
+                M11: c,
+                M12: s,
+                M21: -s,
+                M22: c,
+                M31: x - 0.5 * (size.width * c - size.height * s),
+                M32: y - 0.5 * (size.width * s + size.height * c),
+            });
+            self.target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: point(x, y),
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+            );
+        }
+    }
+}

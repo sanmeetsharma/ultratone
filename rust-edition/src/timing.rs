@@ -1,0 +1,585 @@
+use serde::Deserialize;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct Word {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+#[derive(Clone, Default)]
+pub struct Lyrics {
+    pub lines: Vec<Line>,
+    prefix_end: Vec<f64>,
+    cues: Vec<Line>,
+    pub credits: Vec<Credit>,
+}
+
+#[derive(Clone)]
+pub struct Credit {
+    pub label: String,
+    pub url: Option<String>,
+}
+
+impl Lyrics {
+    pub(crate) fn new(mut lines: Vec<Line>) -> Self {
+        lines.retain(|line| !line.words.is_empty());
+        lines.sort_by(|a, b| a.words[0].start.total_cmp(&b.words[0].start));
+        let mut end: f64 = 0.0;
+        let prefix_end = lines
+            .iter()
+            .map(|line| {
+                for word in &line.words {
+                    end = end.max(word.end);
+                }
+                end
+            })
+            .collect();
+        Self {
+            lines,
+            prefix_end,
+            cues: Vec::new(),
+            credits: Vec::new(),
+        }
+    }
+
+    pub fn has_lines(&self) -> bool {
+        !self.lines.is_empty() || !self.cues.is_empty()
+    }
+
+    pub fn line_at(&self, time: f64) -> Option<&str> {
+        self.cue_at(time).map(|line| line.text.as_str())
+    }
+
+    fn cue_at(&self, time: f64) -> Option<&Line> {
+        let i = self
+            .cues
+            .partition_point(|line| line.words[0].start <= time)
+            .checked_sub(1)?;
+        let line = &self.cues[i];
+        (time < line.words.last()?.end).then_some(line)
+    }
+
+    pub fn estimated_at(&self, time: f64) -> Option<(&Line, usize, f32)> {
+        let line = self.cue_at(time)?;
+        let index = line
+            .words
+            .partition_point(|word| word.start <= time)
+            .checked_sub(1)?;
+        let word = &line.words[index];
+        Some((
+            line,
+            index,
+            ((time - word.start) / (word.end - word.start)) as f32,
+        ))
+    }
+
+    pub fn active(&self, seconds: f64) -> Option<(&Line, usize, f32)> {
+        let n = self
+            .lines
+            .partition_point(|line| line.words[0].start <= seconds);
+        let first = self.prefix_end[..n].partition_point(|end| *end <= seconds);
+        self.lines[first..n].iter().rev().find_map(|line| {
+            let words = &line.words;
+            let n = words.partition_point(|word| word.start <= seconds);
+            let index = n.checked_sub(1)?;
+            let word = &words[index];
+            (seconds < word.end).then(|| {
+                (
+                    line,
+                    index,
+                    ((seconds - word.start) / (word.end - word.start)) as f32,
+                )
+            })
+        })
+    }
+
+    pub fn display(&self, seconds: f64) -> Option<(&Line, usize, f32)> {
+        self.active(seconds).or_else(|| {
+            // Keep the resting pose through brief gaps. The entrance of every next word
+            // still starts at its provider timestamp, including after a seek.
+            let n = self
+                .lines
+                .partition_point(|line| line.words[0].start <= seconds);
+            let line = self.lines.get(n.checked_sub(1)?)?;
+            let i = line
+                .words
+                .partition_point(|word| word.start <= seconds)
+                .checked_sub(1)?;
+            (seconds - line.words[i].end < 0.32).then_some((line, i, 1.0))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Document {
+    lines: Vec<LineData>,
+}
+#[derive(Deserialize)]
+struct LineData {
+    text: String,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    words: Option<Vec<WordData>>,
+}
+#[derive(Deserialize)]
+struct WordData {
+    text: String,
+    start_ms: u64,
+    end_ms: Option<u64>,
+}
+
+fn finish(text: String, mut words: Vec<(String, f64, Option<f64>)>, end: Option<f64>) -> Line {
+    words.retain(|(text, start, _)| !text.trim().is_empty() && start.is_finite());
+    words.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let words = words
+        .iter()
+        .enumerate()
+        .map(|(index, (text, start, stop))| {
+            let next = words.get(index + 1).map(|word| word.1);
+            let stop = stop
+                .filter(|time| *time > *start)
+                .or_else(|| next.filter(|time| *time > *start))
+                .or_else(|| end.filter(|time| *time > *start))
+                .unwrap_or(start + 0.55);
+            Word {
+                text: text.trim().to_owned(),
+                start: *start,
+                end: stop,
+            }
+        })
+        .collect();
+    Line { text, words }
+}
+
+pub fn yaml(raw: &str) -> Lyrics {
+    yaml_with_duration(raw, 0.0)
+}
+
+pub fn yaml_with_duration(raw: &str, duration: f64) -> Lyrics {
+    let Ok(doc) = serde_yaml_ng::from_str::<Document>(raw) else {
+        return Lyrics::default();
+    };
+    let mut cues = Vec::new();
+    let lines = doc
+        .lines
+        .into_iter()
+        .take(1600)
+        .map(|line| {
+            let words: Vec<_> = line
+                .words
+                .unwrap_or_default()
+                .into_iter()
+                .take(180)
+                .map(|word| {
+                    (
+                        word.text,
+                        word.start_ms as f64 / 1000.0,
+                        word.end_ms.map(|ms| ms as f64 / 1000.0),
+                    )
+                })
+                .collect();
+            let end = line.end_ms.map(|ms| ms as f64 / 1000.0);
+            let line_start = line.start_ms.map(|ms| ms as f64 / 1000.0);
+            let line = finish(line.text, words, end);
+            if let Some(start) = line_start.or_else(|| line.words.first().map(|w| w.start)) {
+                let label = if line.words.is_empty() {
+                    line.text.clone()
+                } else {
+                    String::new()
+                };
+                cues.push((start, end.unwrap_or(0.0), label));
+            }
+            line
+        })
+        .collect();
+    let mut lyrics = Lyrics::new(lines);
+    lyrics.cues = finish_cues(cues, duration);
+    lyrics
+}
+
+fn timestamp(stamp: &str) -> Option<f64> {
+    let (minutes, seconds) = stamp.split_once(':')?;
+    let value = minutes.parse::<u32>().ok()? as f64;
+    let seconds = seconds.replace(':', ".").parse::<f64>().ok()?;
+    (seconds.is_finite() && (0.0..60.0).contains(&seconds)).then_some(value * 60.0 + seconds)
+}
+
+fn line_cues(raw: &str, duration: f64) -> Vec<Line> {
+    let mut cues = Vec::new();
+    let offset = lrc_offset(raw);
+    for line in raw.lines().take(1600) {
+        let mut rest = line.trim().trim_start_matches('\u{feff}');
+        let mut starts = Vec::new();
+        while let Some((stamp, tail)) = rest.strip_prefix('[').and_then(|v| v.split_once(']')) {
+            let Some(seconds) = timestamp(stamp) else {
+                break;
+            };
+            starts.push((seconds + offset).max(0.));
+            rest = tail.trim_start();
+        }
+        for start in starts {
+            // Enhanced lines use their own word clocks. A blank marker here
+            // closes any preceding line-only cue when the next line begins.
+            let text = if rest.match_indices('<').any(|(at, _)| {
+                rest[at + 1..]
+                    .split_once('>')
+                    .and_then(|(t, _)| timestamp(t))
+                    .is_some()
+            }) {
+                ""
+            } else {
+                rest.trim()
+            };
+            cues.push((start, 0., text.to_owned()));
+        }
+    }
+    finish_cues(cues, duration)
+}
+
+fn finish_cues(mut cues: Vec<(f64, f64, String)>, duration: f64) -> Vec<Line> {
+    cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 0..cues.len() {
+        let (start, end, _) = &cues[i];
+        let next = cues.get(i + 1).map(|next| next.0);
+        let boundary = next.or((duration > 0.).then_some(duration));
+        cues[i].1 = if end > start {
+            boundary.map_or(*end, |at| end.min(at))
+        } else {
+            boundary.unwrap_or(*start + 6.)
+        };
+    }
+    cues.into_iter()
+        .filter_map(|(start, end, text)| {
+            if !start.is_finite() || !end.is_finite() || start >= end {
+                return None;
+            }
+            let tokens: Vec<_> = text.split_whitespace().collect();
+            if tokens.is_empty() {
+                return None;
+            }
+            let interval = (end - start) / tokens.len() as f64;
+            let count = tokens.len();
+            let words = tokens
+                .into_iter()
+                .enumerate()
+                .map(|(i, token)| Word {
+                    text: token.to_owned(),
+                    start: start + interval * i as f64,
+                    end: if i + 1 == count {
+                        end
+                    } else {
+                        start + interval * (i + 1) as f64
+                    },
+                })
+                .collect();
+            Some(Line { text, words })
+        })
+        .collect()
+}
+
+fn lrc_offset(raw: &str) -> f64 {
+    raw.lines()
+        .find_map(|line| {
+            line.trim_start_matches('\u{feff}')
+                .trim()
+                .strip_prefix("[offset:")?
+                .strip_suffix(']')?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .unwrap_or(0.0)
+        / 1000.0
+}
+
+pub fn lrc(raw: &str) -> Lyrics {
+    lrc_with_duration(raw, 0.0)
+}
+
+pub fn lrc_with_duration(raw: &str, duration: f64) -> Lyrics {
+    let offset = lrc_offset(raw);
+    let lines = raw
+        .lines()
+        .take(1600)
+        .filter_map(|line| {
+            let (stamp, body) = line
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .strip_prefix('[')?
+                .split_once(']')?;
+            let line_start = (timestamp(stamp)? + offset).max(0.0);
+            let stamps: Vec<_> = body
+                .match_indices('<')
+                .take(181)
+                .filter_map(|(at, _)| {
+                    let (stamp, _) = body[at + 1..].split_once('>')?;
+                    let seconds = (timestamp(stamp)? + offset).max(0.0);
+                    Some((at, at + stamp.len() + 2, seconds))
+                })
+                .collect();
+            let mut label = String::new();
+            let first = stamps.first()?;
+            let prefix = &body[..first.0];
+            let mut words = Vec::new();
+            // Some enhanced LRC files use the line timestamp for the first
+            // word and add inline markers starting at the second word.
+            if prefix.split_whitespace().count() == 1 && line_start < first.2 {
+                label.push_str(prefix);
+                words.push((prefix.to_owned(), line_start, Some(first.2)));
+            }
+            words.extend(stamps.iter().enumerate().map(|(i, (_, from, start))| {
+                let next = stamps.get(i + 1);
+                let piece = &body[*from..next.map_or(body.len(), |part| part.0)];
+                label.push_str(piece);
+                (piece.to_owned(), *start, next.map(|part| part.2))
+            }));
+            Some(finish(label.trim().to_owned(), words, None))
+        })
+        .collect();
+    let mut lyrics = Lyrics::new(lines);
+    lyrics.cues = line_cues(raw, duration);
+    lyrics
+}
+
+fn ttml_time(label: &str) -> Option<f64> {
+    let label = label.trim();
+    let seconds = if let Some(ms) = label.strip_suffix("ms") {
+        ms.parse::<f64>().ok()? / 1000.0
+    } else if let Some(seconds) = label.strip_suffix('s') {
+        seconds.parse::<f64>().ok()?
+    } else {
+        let mut seconds = 0.0;
+        for unit in label.split(':') {
+            seconds = seconds * 60.0 + unit.parse::<f64>().ok()?;
+        }
+        seconds
+    };
+    (seconds.is_finite() && (0.0..86_400.0).contains(&seconds)).then_some(seconds)
+}
+
+pub fn ttml(raw: &str) -> Lyrics {
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: 24_000,
+        ..Default::default()
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(raw, options) else {
+        return Lyrics::default();
+    };
+    let mut lines = Vec::new();
+    let mut cues = Vec::new();
+    for line in doc
+        .descendants()
+        .filter(|node| node.tag_name().name() == "p")
+        .take(1600)
+    {
+        let mut label = String::new();
+        let mut words = Vec::new();
+        for node in line
+            .descendants()
+            .filter(|node| node.tag_name().name() == "span")
+            .take(300)
+        {
+            let Some(start) = node.attribute("begin").and_then(ttml_time) else {
+                continue;
+            };
+            let stop = node.attribute("end").and_then(ttml_time).or_else(|| {
+                node.attribute("dur")
+                    .and_then(ttml_time)
+                    .map(|duration| start + duration)
+            });
+            if node
+                .descendants()
+                .skip(1)
+                .any(|child| child.attribute("begin").is_some())
+                || node.ancestors().any(|parent| {
+                    parent.attributes().any(|attr| {
+                        attr.name() == "role"
+                            && matches!(attr.value(), "x-bg" | "x-translation" | "x-roman")
+                    })
+                })
+            {
+                continue;
+            }
+            let text: String = node
+                .descendants()
+                .filter(|child| child.is_text())
+                .filter_map(|child| child.text())
+                .collect();
+            if !text.trim().is_empty() {
+                label.push_str(text.trim());
+                label.push(' ');
+                words.push((text, start, stop));
+            }
+        }
+        let start = line.attribute("begin").and_then(ttml_time);
+        let end = line
+            .attribute("end")
+            .and_then(ttml_time)
+            .or_else(|| Some(start? + line.attribute("dur").and_then(ttml_time)?));
+        if let Some(start) = start {
+            let cue = if words.is_empty() {
+                line.descendants()
+                    .filter(|node| node.is_text())
+                    .filter_map(|node| node.text())
+                    .collect::<String>()
+            } else {
+                String::new()
+            };
+            cues.push((start, end.unwrap_or(0.), cue.trim().to_owned()));
+        }
+        lines.push(finish(label.trim().into(), words, end));
+    }
+    let mut lyrics = Lyrics::new(lines);
+    lyrics.cues = finish_cues(cues, 0.);
+    lyrics
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Position {
+    pub seconds: f64,
+    pub observed: Instant,
+    pub playing: bool,
+    pub rate: f64,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self {
+            seconds: 0.0,
+            observed: Instant::now(),
+            playing: false,
+            rate: 1.0,
+        }
+    }
+}
+
+impl Position {
+    pub fn at(self, now: Instant) -> f64 {
+        self.seconds
+            + if self.playing {
+                now.saturating_duration_since(self.observed).as_secs_f64() * self.rate
+            } else {
+                0.0
+            }
+    }
+}
+
+pub fn sample_lyrics() -> Lyrics {
+    lrc("[00:00.00]<00:00.00>Follow <00:00.63>the <00:01.09>lights <00:01.94>across <00:02.53>the <00:02.89>water<00:03.90>\n\
+         [00:04.00]<00:04.00>Still <00:04.82>currents <00:05.64>carry <00:06.42>us <00:07.05>home<00:07.96>\n\
+         [00:08.00]<00:08.00>Every <00:08.71>shadow <00:09.49>keeps <00:10.14>its <00:10.65>shape<00:11.87>\n\
+         [00:12.00]<00:12.00>When <00:12.65>the <00:13.00>morning <00:13.87>finds <00:14.59>the <00:15.05>shore<00:15.96>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn exact_words_timed_gaps_and_seek() {
+        let words = lrc("[offset:+100]\n[00:00.00]<00:00.20>One <00:00.96>two<00:01.18>\n[00:04.20]Line-only.\n[00:05.20]<00:05.20>Again<00:05.55>");
+        assert!(words.active(0.29).is_none());
+        assert_eq!(words.active(0.31).unwrap().0.words[0].text, "One");
+        assert_eq!(words.active(1.07).unwrap().1, 1);
+        assert!(words.active(1.3).is_none());
+        assert!(words.active(4.3).is_none());
+        assert_eq!(words.active(5.45).unwrap().0.text, "Again");
+        assert_eq!(words.active(0.31).unwrap().1, 0);
+    }
+
+    #[test]
+    fn ordinary_and_enhanced_lrc_can_share_a_recording() {
+        let lyrics = lrc_with_duration("[00:01.00]Opening line\n[00:02.00]\n[00:03.00]First <00:03.70>next<00:04.00>\n[00:05.00][00:07.00]Refrain", 8.0);
+        assert!(lyrics.has_lines());
+        assert_eq!(lyrics.line_at(1.5), Some("Opening line"));
+        assert!(lyrics.active(1.5).is_none());
+        assert!(lyrics.line_at(2.5).is_none());
+        assert_eq!(lyrics.active(3.1).unwrap().0.words[0].text, "First");
+        assert_eq!(lyrics.active(3.8).unwrap().1, 1);
+        assert!(lyrics.line_at(3.8).is_none());
+        assert_eq!(lyrics.line_at(5.0), Some("Refrain"));
+        assert_eq!(lyrics.line_at(7.8), Some("Refrain"));
+        assert!(lyrics.line_at(8.0).is_none());
+        assert!(!lrc("[00:01.00]\n[00:02.00]").has_lines());
+    }
+
+    #[test]
+    fn provider_short_word_end_and_resting_pose() {
+        let lyrics = yaml("lines:\n- text: First next\n  words:\n  - {text: First, start_ms: 1000, end_ms: 1010}\n  - {text: next, start_ms: 1400, end_ms: 1750}");
+        assert!(lyrics.active(1.009).is_some());
+        assert!(lyrics.active(1.010).is_none());
+        assert_eq!(lyrics.display(1.1).unwrap().2, 1.0);
+        assert!(lyrics.display(1.35).is_none());
+        assert_eq!(lyrics.display(1.4).unwrap().1, 1);
+    }
+
+    #[test]
+    fn provider_word_ends_and_playback_clock() {
+        let lyrics = yaml("lines:\n- text: First last\n  end_ms: 2200\n  words:\n  - {text: First, start_ms: 250, end_ms: 500}\n  - {text: last, start_ms: 1800}\n- {text: line only, start_ms: 3000}\n");
+        assert_eq!(lyrics.active(0.25).unwrap().1, 0);
+        assert!(lyrics.active(0.6).is_none());
+        assert_eq!(lyrics.active(1.9).unwrap().1, 1);
+        assert!(lyrics.active(3.1).is_none());
+        let now = Instant::now();
+        let frame = Position {
+            seconds: 34.0,
+            observed: now - Duration::from_millis(600),
+            playing: true,
+            rate: 1.25,
+        };
+        assert_eq!(frame.at(now), 34.75);
+        assert_eq!(
+            Position {
+                playing: false,
+                ..frame
+            }
+            .at(now),
+            34.0
+        );
+    }
+
+    #[test]
+    fn estimates_even_word_intervals_and_keeps_provider_times() {
+        let lyrics = lrc_with_duration(
+            "[00:02.00]Wait  for us\n[00:08.00]<00:08.300>Exact <00:09.50>timing<00:10.00>\n[00:12.00]We know",
+            16.0,
+        );
+        assert!(lyrics.estimated_at(1.9).is_none());
+        let (line, word, phase) = lyrics.estimated_at(5.0).unwrap();
+        assert_eq!((word, phase), (1, 0.5));
+        assert_eq!(line.words[word].text, "for");
+        assert_eq!(line.words[word].start, 4.0);
+        assert_eq!(line.words[word].end, 6.0);
+        assert!(lyrics.estimated_at(8.0).is_none());
+        assert_eq!(lyrics.active(9.1).unwrap().1, 0);
+        assert_eq!(lyrics.active(9.55).unwrap().1, 1);
+        assert_eq!(lyrics.estimated_at(14.0).unwrap().1, 1);
+        assert!(lyrics.estimated_at(16.0).is_none());
+        assert_eq!(lyrics.estimated_at(2.1).unwrap().1, 0);
+    }
+
+    #[test]
+    fn ttml_preserves_span_boundaries_and_skips_line_only_cues() {
+        let data = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+        <p begin="00:02.000" end="00:04.900"><span begin="00:02.030" end="2.82s">First</span>
+        <span begin="3.10s" dur="300ms">second</span></p><p begin="9s" end="16s">Only a line</p>
+        </div></body></tt>"#;
+        let lyrics = ttml(data);
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.active(2.05).unwrap().0.words[0].text, "First");
+        assert!(lyrics.active(2.95).is_none());
+        assert_eq!(lyrics.active(3.2).unwrap().1, 1);
+        assert!(lyrics.active(3.41).is_none());
+        assert_eq!(lyrics.estimated_at(11.5).unwrap().1, 1);
+        assert!(lyrics.estimated_at(16.0).is_none());
+    }
+}

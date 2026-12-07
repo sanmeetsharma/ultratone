@@ -1,0 +1,43 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    env:
+      ULTRATONE_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: pwsh
+        working-directory: rust-edition
+        run: |
+          cargo +stable test --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./package.ps1
+      - name: Publish release
+        shell: pwsh
+        working-directory: rust-edition
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ULTRATONE_COMMIT: ${{ github.sha }}
+        run: |
+          $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+          if (!$version) { throw 'Missing numeric Cargo package version.' }
+          $tag = "v$version-build.$env:ULTRATONE_BUILD"
+          $exe = "release/portable-$version/Ultratone.exe"
+          $archive = "release/Ultratone Rust $version.zip"
+          gh release create $tag $exe $archive --target $env:ULTRATONE_COMMIT --latest --title "Ultratone $version (build $env:ULTRATONE_BUILD)" --generate-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

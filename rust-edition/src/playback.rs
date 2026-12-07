@@ -1,0 +1,963 @@
+use crate::{
+    capture::Source,
+    timing::{self, Lyrics, Position},
+};
+use image::{AnimationDecoder, ImageDecoder, ImageReader, Limits, RgbaImage};
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    core::AgileReference,
+    Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session,
+        GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    },
+    Storage::Streams::{DataReader, IRandomAccessStreamReference},
+};
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub title: String,
+    pub artist: String,
+}
+
+pub struct Thumbnail {
+    pub row: Row,
+    pub image: Arc<RgbaImage>,
+}
+
+#[derive(Clone)]
+pub struct Track {
+    pub id: String,
+    pub row: Row,
+    pub album: String,
+    pub duration: f64,
+    pub position: Position,
+    pub spotify: bool,
+    pub art: Option<Arc<Artwork>>,
+}
+
+pub struct Artwork {
+    pub still: RgbaImage,
+    pub glass: RgbaImage,
+    pub color: [f32; 3],
+}
+
+impl Artwork {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits.clone());
+        let mut first_frame = None;
+        match reader.format() {
+            Some(image::ImageFormat::WebP) => {
+                if let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+                    if decoder.has_animation() && decoder.set_limits(limits.clone()).is_ok() {
+                        first_frame = decoder.into_frames().next().and_then(Result::ok);
+                    }
+                }
+            }
+            Some(image::ImageFormat::Gif) => {
+                if let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+                    if decoder.set_limits(limits).is_ok() {
+                        first_frame = decoder.into_frames().next().and_then(Result::ok);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let still = if let Some(first) = first_frame {
+            first.into_buffer()
+        } else {
+            let cover = reader.decode().ok()?;
+            let size = cover.width().max(cover.height());
+            if size < 720 || size > 1024 {
+                cover
+                    .resize(
+                        size.clamp(720, 1024),
+                        size.clamp(720, 1024),
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                    .into_rgba8()
+            } else {
+                cover.into_rgba8()
+            }
+        };
+        let glass = Self::glass_surface(&still);
+        let color = Self::palette(&still);
+        Some(Self {
+            still,
+            glass,
+            color,
+        })
+    }
+
+    fn glass_surface(still: &RgbaImage) -> RgbaImage {
+        // Refract a continuous surface once per cover. The renderer can then move one bitmap
+        // without tearing the cover into independently moving strips.
+        let base = image::imageops::blur(&image::imageops::thumbnail(still, 512, 512), 2.2);
+        let (w, h) = base.dimensions();
+        let waves: Vec<_> = (0..w)
+            .map(|x| {
+                let u = x as f32 / w as f32;
+                ((u * 8.4 - 1.1).sin() * 0.075, (u * 5.1).cos() * 0.048)
+            })
+            .collect();
+        RgbaImage::from_fn(w, h, |x, y| {
+            let (bend, curve) = waves[x as usize];
+            let v = y as f32 / h as f32;
+            let ridge = v - 0.47 - bend * 2.8 - (x as f32 / w as f32 - 0.5) * 0.57;
+            let slope = ridge / (ridge * ridge + 0.0016).sqrt();
+            let sx = (x as f32 + w as f32 * (curve + 0.041 * slope))
+                .round()
+                .clamp(0., (w - 1) as f32) as u32;
+            let sy = (y as f32 + h as f32 * (bend - 0.075 * slope))
+                .round()
+                .clamp(0., (h - 1) as f32) as u32;
+            let mut pixel = *base.get_pixel(sx, sy);
+            let light = (1. - (ridge.abs() / 0.021).min(1.)).powi(2) * 0.10;
+            for channel in &mut pixel.0[..3] {
+                *channel = (*channel as f32 * (1. - light) + 255. * light) as u8;
+            }
+            pixel
+        })
+    }
+
+    fn palette(still: &RgbaImage) -> [f32; 3] {
+        let small = image::imageops::thumbnail(still, 32, 32);
+        let mut bins = [[0.0; 4]; 48];
+        for pixel in small.pixels() {
+            let [r, g, b, a] = pixel.0.map(|v| v as f32 / 255.0);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            if a < 0.5 || max < 0.11 {
+                continue;
+            }
+            let spread = max - min;
+            let hue = if spread < 0.04 {
+                0.0
+            } else if max == r {
+                (g - b) / spread
+            } else if max == g {
+                2.0 + (b - r) / spread
+            } else {
+                4.0 + (r - g) / spread
+            };
+            let bin = if spread < 0.10 {
+                47
+            } else {
+                ((hue.rem_euclid(6.0) * 7.8) as usize).min(46)
+            };
+            let weight = (0.12 + spread * 3.0) * max;
+            bins[bin][0] += weight * r;
+            bins[bin][1] += weight * g;
+            bins[bin][2] += weight * b;
+            bins[bin][3] += weight;
+        }
+        let best = bins.iter().max_by(|a, b| a[3].total_cmp(&b[3])).unwrap();
+        if best[3] == 0.0 {
+            return [0.73, 0.82, 0.94];
+        }
+        let max = best[0].max(best[1]).max(best[2]);
+        [best[0], best[1], best[2]].map(|n| 0.23 + n / max * 0.72)
+    }
+}
+
+pub type Latest = Arc<Mutex<Option<Track>>>;
+
+#[derive(Clone, Copy)]
+pub enum Control {
+    Previous,
+    Toggle,
+    Next,
+}
+
+fn select(manager: &Manager, source: Source) -> Option<Session> {
+    if let Ok(active) = manager.GetCurrentSession() {
+        if active
+            .SourceAppUserModelId()
+            .is_ok_and(|id| source.matches(&id.to_string_lossy()))
+        {
+            return Some(active);
+        }
+    }
+    let sessions = manager.GetSessions().ok()?;
+    let mut idle = None;
+    for i in 0..sessions.Size().ok()? {
+        let Ok(session) = sessions.GetAt(i) else {
+            continue;
+        };
+        if !session
+            .SourceAppUserModelId()
+            .is_ok_and(|id| source.matches(&id.to_string_lossy()))
+        {
+            continue;
+        }
+        if session
+            .GetPlaybackInfo()
+            .is_ok_and(|p| p.PlaybackStatus().ok() == Some(Status::Playing))
+        {
+            return Some(session);
+        }
+        idle = Some(session);
+    }
+    idle
+}
+
+fn artwork(reference: &IRandomAccessStreamReference) -> Option<Artwork> {
+    let stream = reference.OpenReadAsync().ok()?.join().ok()?;
+    let len = stream.Size().ok()?;
+    if !(1..=12_000_000).contains(&len) {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+    let count = reader.LoadAsync(len as u32).ok()?.join().ok()? as usize;
+    let mut bytes = vec![0; count];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Artwork::decode(&bytes)
+}
+
+fn utc_ticks() -> i64 {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    116_444_736_000_000_000 + (unix.as_nanos() / 100) as i64
+}
+
+#[derive(Default)]
+struct Clock {
+    stamp: Option<(i64, i64)>,
+    position: Position,
+}
+
+impl Clock {
+    fn update(
+        &mut self,
+        ticks: i64,
+        stamp: i64,
+        playing: bool,
+        rate: f64,
+        now: Instant,
+        utc: i64,
+    ) -> Position {
+        if self.stamp != Some((ticks, stamp)) {
+            let age = if playing && stamp > 130_000_000_000_000_000 {
+                (utc - stamp).max(0) as f64 / 10_000_000.0
+            } else {
+                0.0
+            };
+            self.position = Position {
+                seconds: ((ticks.max(0) as f64 / 10_000_000.0) + age * rate),
+                observed: now,
+                playing,
+                rate,
+            };
+            self.stamp = Some((ticks, stamp));
+        } else if self.position.playing != playing || (self.position.rate - rate).abs() > 0.001 {
+            self.position = Position {
+                seconds: self.position.at(now),
+                observed: now,
+                playing,
+                rate,
+            };
+        }
+        self.position
+    }
+}
+
+pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control>) {
+    let (queue, requests) =
+        mpsc::sync_channel::<(String, AgileReference<IRandomAccessStreamReference>)>(1);
+    let (respond, images) = mpsc::sync_channel(2);
+    thread::spawn(move || {
+        if wasapi::initialize_mta().is_err() {
+            return;
+        }
+        while let Ok((id, thumbnail)) = requests.recv() {
+            if let Some(cover) = thumbnail
+                .resolve()
+                .ok()
+                .and_then(|reference| artwork(&reference))
+            {
+                let _ = respond.send((id, Arc::new(cover)));
+            }
+        }
+    });
+    thread::spawn(move || {
+        if wasapi::initialize_mta().is_err() {
+            return;
+        }
+        let mut manager = None;
+        let mut track: Option<Track> = None;
+        let mut clock = Clock::default();
+        let mut last_art: Option<Instant> = None;
+        let mut old_timeline = None;
+        let mut previous_source = None;
+        loop {
+            let source = Source::ALL[selected.load(Ordering::Relaxed) as usize];
+            if previous_source != Some(source) {
+                track = None;
+                clock = Clock::default();
+                old_timeline = None;
+                last_art = None;
+                previous_source = Some(source);
+            }
+            if source == Source::Sample {
+                track = None;
+                *latest.lock().unwrap() = None;
+                thread::sleep(Duration::from_millis(180));
+                continue;
+            }
+            if manager.is_none() {
+                manager = Manager::RequestAsync().ok().and_then(|op| op.join().ok());
+            }
+            if let Some(session) = manager.as_ref().and_then(|manager| select(manager, source)) {
+                let presentation = session
+                    .TryGetMediaPropertiesAsync()
+                    .ok()
+                    .and_then(|op| op.join().ok());
+                if let Some(song) = presentation {
+                    let source_id = session
+                        .SourceAppUserModelId()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let row = Row {
+                        title: song.Title().unwrap_or_default().to_string_lossy(),
+                        artist: song.Artist().unwrap_or_default().to_string_lossy(),
+                    };
+                    let album = song.AlbumTitle().unwrap_or_default().to_string_lossy();
+                    let id = format!("{}|{}|{}|{}", source_id, row.title, row.artist, album);
+                    if !row.title.trim().is_empty() {
+                        let changed = track.as_ref().is_none_or(|track| track.id != id);
+                        if changed {
+                            last_art = None;
+                            old_timeline = clock.stamp;
+                            clock = Clock::default();
+                            track = Some(Track {
+                                id,
+                                row,
+                                album,
+                                duration: 0.0,
+                                position: Position::default(),
+                                spotify: Source::Spotify.matches(&source_id),
+                                art: None,
+                            });
+                        }
+                        if let Some(current) = &mut track {
+                            let now = Instant::now();
+                            if let (Ok(time), Ok(info)) =
+                                (session.GetTimelineProperties(), session.GetPlaybackInfo())
+                            {
+                                let begin = time.StartTime().map_or(0, |t| t.Duration);
+                                let ticks = time.Position().map_or(0, |t| t.Duration) - begin;
+                                let stamp = time.LastUpdatedTime().map_or(0, |t| t.UniversalTime);
+                                if old_timeline != Some((ticks, stamp)) {
+                                    old_timeline = None;
+                                    current.duration =
+                                        (time.EndTime().map_or(begin, |t| t.Duration) - begin)
+                                            .max(0) as f64
+                                            / 10_000_000.0;
+                                    let playing =
+                                        info.PlaybackStatus().ok() == Some(Status::Playing);
+                                    let rate = info
+                                        .PlaybackRate()
+                                        .ok()
+                                        .and_then(|value| value.Value().ok())
+                                        .filter(|v| (0.1..=8.0).contains(v))
+                                        .unwrap_or(1.0);
+                                    current.position =
+                                        clock.update(ticks, stamp, playing, rate, now, utc_ticks());
+                                }
+                            }
+                            for (id, cover) in images.try_iter() {
+                                if id == current.id {
+                                    current.art = Some(cover);
+                                }
+                            }
+                            if selected.load(Ordering::Relaxed) == source as u8 {
+                                *latest.lock().unwrap() = Some(current.clone());
+                            }
+                            if current.art.is_none()
+                                && last_art.is_none_or(|at| at.elapsed().as_secs() >= 2)
+                            {
+                                last_art = Some(now);
+                                if let Ok(reference) = song
+                                    .Thumbnail()
+                                    .and_then(|reference| AgileReference::new(&reference))
+                                {
+                                    let _ = queue.try_send((current.id.clone(), reference));
+                                }
+                            }
+                        }
+                    } else {
+                        track = None;
+                        *latest.lock().unwrap() = None;
+                    }
+                }
+                if let Some(command) = controls
+                    .try_recv()
+                    .ok()
+                    .filter(|_| selected.load(Ordering::Relaxed) == source as u8)
+                {
+                    let result = match command {
+                        Control::Previous => session.TrySkipPreviousAsync(),
+                        Control::Toggle => session.TryTogglePlayPauseAsync(),
+                        Control::Next => session.TrySkipNextAsync(),
+                    };
+                    if let Ok(op) = result {
+                        let _ = op.join();
+                    }
+                }
+            } else {
+                track = None;
+                clock = Clock::default();
+                *latest.lock().unwrap() = None;
+                let _ = controls.try_recv();
+            }
+            thread::sleep(Duration::from_millis(215));
+        }
+    });
+}
+
+pub(crate) fn normalized(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn local_lyrics(folder: &Path, track: &Track) -> Option<Lyrics> {
+    let title = normalized(&track.row.title);
+    let artist = normalized(&track.row.artist);
+    let keys = [
+        format!("{artist}{title}"),
+        format!("{title}{artist}"),
+        title,
+    ];
+    let mut fallback = None;
+    for extension in ["yaml", "yml", "ttml", "lrc"] {
+        for entry in fs::read_dir(folder).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((name, suffix)) = name.rsplit_once('.') else {
+                continue;
+            };
+            if !suffix.eq_ignore_ascii_case(extension)
+                || !keys.contains(&normalized(name.trim_end_matches(".lyricsfile")))
+            {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|meta| meta.len() <= 450_000) {
+                if let Ok(raw) = fs::read_to_string(entry.path()) {
+                    let found = match extension {
+                        "lrc" => timing::lrc_with_duration(&raw, track.duration),
+                        "ttml" => timing::ttml(&raw),
+                        _ => timing::yaml(&raw),
+                    };
+                    if !found.lines.is_empty() {
+                        return Some(found);
+                    }
+                    if found.has_lines() && fallback.is_none() {
+                        fallback = Some(found);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn catalog_identity(row: &Row) -> Row {
+    let mut title = row.title.trim();
+    let mut artist = row.artist.trim();
+    if let Some((credit, suffix)) = artist.rsplit_once(" - ") {
+        if suffix.eq_ignore_ascii_case("topic") {
+            artist = credit.trim();
+        }
+    }
+    while let Some(at) = title.rfind(['(', '[']) {
+        let tag = title[at..]
+            .trim_matches(['(', ')', '[', ']'])
+            .trim()
+            .to_lowercase();
+        if ![
+            "official music video",
+            "official video",
+            "official audio",
+            "lyric video",
+            "official lyric video",
+            "lyrics",
+            "visualizer",
+        ]
+        .contains(&tag.as_str())
+        {
+            break;
+        }
+        title = title[..at].trim_end();
+    }
+    if let Some((credit, name)) = title.split_once(" - ") {
+        if artist.is_empty() || normalized(credit) == normalized(artist).trim_end_matches("vevo") {
+            artist = credit.trim();
+            title = name.trim();
+        }
+    }
+    Row {
+        title: title.into(),
+        artist: artist.into(),
+    }
+}
+
+fn lead_credit(artist: &str) -> &str {
+    [";", " feat. ", " feat ", " ft. ", " featuring "]
+        .iter()
+        .filter_map(|split| artist.find(split))
+        .min()
+        .map_or(artist, |end| &artist[..end])
+        .trim()
+}
+
+fn matching_rows<'a>(rows: &'a Value, track: &Track) -> Vec<&'a Value> {
+    let title = normalized(&track.row.title);
+    let artist = normalized(lead_credit(&track.row.artist.to_lowercase()));
+    let album = normalized(&track.album);
+    let mut hits: Vec<_> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            normalized(item["trackName"].as_str().unwrap_or("")) == title
+                && normalized(lead_credit(
+                    &item["artistName"].as_str().unwrap_or("").to_lowercase(),
+                )) == artist
+                && (track.duration < 1.0
+                    || item["duration"]
+                        .as_f64()
+                        .is_some_and(|seconds| (seconds - track.duration).abs() <= 3.0))
+        })
+        .collect();
+    let same_album = |item: &Value| {
+        !album.is_empty() && normalized(item["albumName"].as_str().unwrap_or("")) == album
+    };
+    if track.duration < 1.0 && hits.iter().any(|item| same_album(item)) {
+        // Before Windows publishes a duration, the album may be the only way
+        // to distinguish a studio recording from a live version of the same title.
+        hits.retain(|item| same_album(item));
+    }
+    hits.sort_by_key(|item| {
+        (
+            item["hasWordSync"].as_bool() != Some(true),
+            !same_album(item),
+            if track.duration >= 1.0 {
+                ((item["duration"].as_f64().unwrap_or_default() - track.duration).abs() * 10.)
+                    as u32
+            } else {
+                0
+            },
+        )
+    });
+    hits
+}
+
+fn catalog_lyrics(value: &Value, duration: f64) -> Lyrics {
+    let mut lyrics = value["lyricsfile"]
+        .as_str()
+        .map(|raw| timing::yaml_with_duration(raw, duration))
+        .unwrap_or_default();
+    if lyrics.lines.is_empty() {
+        if let Some(lrc) = value["syncedLyrics"].as_str() {
+            let alternate = timing::lrc_with_duration(lrc, duration);
+            if !alternate.lines.is_empty() || !lyrics.has_lines() {
+                lyrics = alternate;
+            }
+        }
+    }
+    lyrics
+}
+
+fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Error> {
+    let read = |url: url::Url| -> Result<Value, ureq::Error> {
+        agent
+            .get(url.as_str())
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .read_json()
+    };
+    let search = |route: &str| {
+        let mut url = url::Url::parse("https://lrclib.net/api/")
+            .unwrap()
+            .join(route)
+            .unwrap();
+        url.query_pairs_mut()
+            .append_pair("track_name", &track.row.title)
+            .append_pair("artist_name", lead_credit(&track.row.artist.to_lowercase()));
+        read(url)
+    };
+    // Search the small metadata index first. Fetch complete lyrics only for the matching release.
+    let summary = match search("v2/search") {
+        Ok(value) if value.is_array() => Some(value),
+        Ok(_) | Err(ureq::Error::StatusCode(404 | 405)) => None,
+        Err(error) => return Err(error),
+    };
+    let rows = match summary {
+        Some(rows) => rows,
+        None => search("search")?,
+    };
+    let mut fallback = Lyrics::default();
+    for row in matching_rows(&rows, track).into_iter().take(5) {
+        if row["instrumental"].as_bool() == Some(true) {
+            continue;
+        }
+        if fallback.has_lines() && row["hasWordSync"].as_bool() == Some(false) {
+            break;
+        }
+        let record;
+        let data = if row["lyricsfile"].is_string() || row["syncedLyrics"].is_string() {
+            row
+        } else if let Some(id) = row["id"].as_u64() {
+            let url = url::Url::parse(&format!("https://lrclib.net/api/get/{id}")).unwrap();
+            match read(url) {
+                Ok(value) => {
+                    record = value;
+                    &record
+                }
+                Err(ureq::Error::StatusCode(404)) => continue,
+                Err(error) if !fallback.has_lines() => return Err(error),
+                Err(_) => break,
+            }
+        } else {
+            continue;
+        };
+        let duration = data["duration"].as_f64().unwrap_or(track.duration);
+        let lyrics = catalog_lyrics(data, duration);
+        if !lyrics.lines.is_empty() {
+            return Ok(lyrics);
+        }
+        if !fallback.has_lines() {
+            fallback = lyrics;
+        }
+    }
+    Ok(fallback)
+}
+
+fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
+    if track.duration < 2.0 {
+        return None;
+    }
+    let mut request = url::Url::parse("https://unison.betterlyrics.org/lyrics").ok()?;
+    let length = track.duration.round().to_string();
+    request.query_pairs_mut().extend_pairs([
+        ("song", track.row.title.as_str()),
+        ("artist", track.row.artist.as_str()),
+        ("duration", &length),
+    ]);
+    let response: Value = agent
+        .get(request.as_str())
+        .header(
+            "User-Agent",
+            "Ultratone/2.0 (Windows word-synced visualizer)",
+        )
+        .call()
+        .ok()?
+        .body_mut()
+        .with_config()
+        .limit(460_000)
+        .read_json()
+        .ok()?;
+    let data = &response["data"];
+    if data["syncType"].as_str()? != "richsync"
+        || response["matchedBy"]
+            .as_str()
+            .or(data["matchedBy"].as_str())
+            == Some("linked_video")
+        || normalized(data["song"].as_str()?) != normalized(&track.row.title)
+    {
+        return None;
+    }
+    let raw = data["lyrics"].as_str()?;
+    let mut lyrics = match data["format"].as_str()? {
+        "ttml" => timing::ttml(raw),
+        "lrc" => timing::lrc(raw),
+        _ => return None,
+    };
+    if lyrics.lines.is_empty() {
+        return None;
+    }
+    let segment = |raw: &str, max: usize| {
+        !raw.is_empty()
+            && raw.len() <= max
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    };
+    let video = data["videoId"]
+        .as_str()
+        .filter(|id| id.len() == 11 && segment(id, 11))?;
+    let curator = data["submitter"]["keyId"]
+        .as_str()
+        .filter(|id| segment(id, 96))?;
+    let submitter = data["submitter"]["displayName"].as_str()?.trim();
+    if submitter.is_empty() {
+        return None;
+    }
+    lyrics.credits = vec![
+        timing::Credit {
+            label: "Lyrics from Unison".into(),
+            url: Some(format!("https://unison.betterlyrics.org/song/{video}")),
+        },
+        timing::Credit {
+            label: format!(
+                "Submitted by {}",
+                submitter.chars().take(60).collect::<String>()
+            ),
+            url: Some(format!("https://unison.betterlyrics.org/curator/{curator}")),
+        },
+    ];
+    Some(lyrics)
+}
+
+pub type LyricRequests = Arc<Mutex<Option<Track>>>;
+pub struct LyricReply {
+    pub id: String,
+    pub duration: f64,
+    pub lyrics: Arc<Lyrics>,
+    pub retry: bool,
+}
+
+pub fn same_duration(a: f64, b: f64) -> bool {
+    (a < 1.0 && b < 1.0) || (a >= 1.0 && b >= 1.0 && (a - b).abs() <= 3.0)
+}
+
+pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<LyricReply>) {
+    thread::spawn(move || {
+        let agent = crate::http_agent();
+        let mut spicy = crate::spicy::Provider::from_env();
+        let mut cache: VecDeque<(String, f64, Arc<Lyrics>, Instant)> = VecDeque::new();
+        loop {
+            let next = latest.lock().unwrap().take();
+            if let Some(mut track) = next {
+                if let Some((_, _, lyrics, _)) = cache.iter().find(|(id, duration, _, at)| {
+                    *id == track.id
+                        && same_duration(*duration, track.duration)
+                        && at.elapsed().as_secs() < 900
+                }) {
+                    let _ = results.send(LyricReply {
+                        id: track.id,
+                        duration: track.duration,
+                        lyrics: lyrics.clone(),
+                        retry: false,
+                    });
+                } else {
+                    let mut found = local_lyrics(&folder, &track);
+                    let mut retry = false;
+                    track.row = catalog_identity(&track.row);
+                    if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
+                        && !track.row.artist.is_empty()
+                    {
+                        if let Some(exact) = spicy
+                            .as_mut()
+                            .and_then(|provider| provider.lyrics(&agent, &track))
+                        {
+                            found = Some(exact);
+                        }
+                    }
+                    if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
+                        && !track.row.artist.is_empty()
+                    {
+                        let catalog = online_lyrics(&agent, &track);
+                        retry = catalog.is_err();
+                        if let Ok(catalog) = catalog {
+                            if found.is_none() || !catalog.lines.is_empty() {
+                                found = Some(catalog);
+                            }
+                        }
+                        if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty()) {
+                            if let Some(exact) = unison(&agent, &track) {
+                                retry = false;
+                                found = Some(exact);
+                            }
+                        }
+                    }
+                    let lyrics = Arc::new(found.unwrap_or_default());
+                    if lyrics.has_lines() && !retry {
+                        cache.push_back((
+                            track.id.clone(),
+                            track.duration,
+                            lyrics.clone(),
+                            Instant::now(),
+                        ));
+                        if cache.len() > 16 {
+                            cache.pop_front();
+                        }
+                    }
+                    let _ = results.send(LyricReply {
+                        id: track.id,
+                        duration: track.duration,
+                        lyrics,
+                        retry,
+                    });
+                }
+            }
+            thread::sleep(Duration::from_millis(90));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn match_recording_with_delayed_album_or_duration() {
+        let mut track = Track {
+            id: "track".into(),
+            row: Row {
+                title: "Lover’s Rock".into(),
+                artist: "TV Girl".into(),
+            },
+            album: "French Exit".into(),
+            duration: 0.0,
+            position: Position::default(),
+            spotify: false,
+            art: None,
+        };
+        let rows = json!([
+            {"id":1,"trackName":"Lovers Rock","artistName":"TV Girl","albumName":"Live","duration":245,"hasWordSync":true},
+            {"id":2,"trackName":"Lovers Rock","artistName":"TV Girl","albumName":"French Exit","duration":214,"hasWordSync":false},
+            {"id":3,"trackName":"Lovers Rock","artistName":"Another Artist","albumName":"French Exit","duration":214,"hasWordSync":true},
+            {"id":4,"trackName":"Lovers Rock","artistName":"TV Girl","albumName":"TV Girl","duration":214,"hasWordSync":true}
+        ]);
+        let ids = |track: &Track| {
+            matching_rows(&rows, track)
+                .into_iter()
+                .map(|row| row["id"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&track), vec![2]);
+        track.album.clear();
+        track.duration = 213.7;
+        assert_eq!(ids(&track), vec![4, 2]);
+        assert!(!same_duration(0., track.duration));
+        assert!(same_duration(214., track.duration));
+    }
+
+    #[test]
+    fn browser_metadata_and_line_only_catalog_records() {
+        let row = catalog_identity(&Row {
+            title: "Tame Impala - Reality In Motion (Official Audio)".into(),
+            artist: "TameImpalaVEVO".into(),
+        });
+        assert_eq!(
+            row,
+            Row {
+                title: "Reality In Motion".into(),
+                artist: "Tame Impala".into()
+            }
+        );
+        let marked_live = catalog_identity(&Row {
+            title: "Song (Live)".into(),
+            artist: "Artist - Topic".into(),
+        });
+        assert_eq!(
+            marked_live,
+            Row {
+                title: "Song (Live)".into(),
+                artist: "Artist".into()
+            }
+        );
+        let lyrics = catalog_lyrics(
+            &json!({
+                "lyricsfile":"lines:\n- {text: A line, start_ms: 2000, end_ms: 4200}", "syncedLyrics":""
+            }),
+            10.,
+        );
+        assert_eq!(lyrics.line_at(2.0), Some("A line"));
+        assert_eq!(lyrics.line_at(4.2), None);
+        assert!(lyrics.active(3.).is_none());
+    }
+    #[test]
+    #[ignore = "requires the live LRCLIB API"]
+    fn live_catalog_word_timing() {
+        let agent = crate::http_agent();
+        for (title, artist, album, duration) in [
+            ("Lovers Rock", "TV Girl", "French Exit", 213.7),
+            ("Reality In Motion", "Tame Impala", "Currents", 252.6),
+            ("One More Hour", "Tame Impala", "The Slow Rush", 432.8),
+            ("Ride", "Twenty One Pilots", "Blurryface", 214.5),
+            ("Redbone", "Childish Gambino", "Awaken, My Love!", 326.9),
+            ("Sweater Weather", "The Neighbourhood", "I Love You.", 240.4),
+        ] {
+            let track = Track {
+                id: title.into(),
+                row: Row {
+                    title: title.into(),
+                    artist: artist.into(),
+                },
+                album: album.into(),
+                duration,
+                position: Position::default(),
+                spotify: true,
+                art: None,
+            };
+            let lyrics =
+                online_lyrics(&agent, &track).unwrap_or_else(|err| panic!("{title}: {err:?}"));
+            let words: usize = lyrics.lines.iter().map(|line| line.words.len()).sum();
+            println!("{title}: {words} timed words");
+            assert!(words > 40, "{title}");
+        }
+    }
+    #[test]
+    fn repeated_snapshot_pause_and_backward_seek() {
+        let mut clock = Clock::default();
+        let now = Instant::now();
+        let utc = 134_000_000_000_000_000;
+        let first = clock.update(80_000_000, utc - 5_000_000, true, 1.0, now, utc);
+        assert_eq!(first.at(now), 8.5);
+        let later = now + Duration::from_secs(2);
+        let repeated = clock.update(
+            80_000_000,
+            utc - 5_000_000,
+            true,
+            1.0,
+            later,
+            utc + 20_000_000,
+        );
+        assert_eq!(repeated.observed, now);
+        let paused = clock.update(
+            80_000_000,
+            utc - 5_000_000,
+            false,
+            1.0,
+            later,
+            utc + 20_000_000,
+        );
+        assert_eq!(paused.at(later + Duration::from_secs(3)), 10.5);
+        let sought = clock.update(
+            12_000_000,
+            utc + 20_000_000,
+            false,
+            1.0,
+            later,
+            utc + 20_000_000,
+        );
+        assert_eq!(sought.at(later), 1.2);
+    }
+}

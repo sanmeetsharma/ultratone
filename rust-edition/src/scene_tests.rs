@@ -1,0 +1,199 @@
+use super::*;
+use crate::{
+    playback::Artwork,
+    timing::{sample_lyrics, Position},
+};
+use std::{path::PathBuf, sync::Arc};
+use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
+
+#[test]
+fn old_timeline_preferences_survive_and_removed_presets_open_record() {
+    assert_eq!(saved_template(5), TIMELINE);
+    for obsolete in [0, 1, 2, 3, 4, 6, usize::MAX] {
+        assert_eq!(saved_template(obsolete), 0);
+    }
+    assert_eq!(TEMPLATES.map(|(id, _, _)| id), [0, TIMELINE]);
+}
+
+#[test]
+fn all_templates_draw_moving_frames_after_twelve_seconds() {
+    const W: usize = 1280;
+    const H: usize = 720;
+    let outputs = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from);
+    let mut bits = std::ptr::null_mut();
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: W as i32,
+            biHeight: -(H as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dc = unsafe { CreateCompatibleDC(None) };
+    let bitmap =
+        unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
+    let old = unsafe { SelectObject(dc, bitmap.into()) };
+    let mut painter = Painter::for_dc(
+        dc,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        },
+    )
+    .unwrap();
+    let track = Track {
+        id: "sample".into(),
+        row: Row {
+            title: "Still Current".into(),
+            artist: "Ultratone Sessions".into(),
+        },
+        album: "Low Light".into(),
+        duration: 16.,
+        position: Position {
+            playing: true,
+            ..Default::default()
+        },
+        spotify: false,
+        art: Some(Arc::new(
+            Artwork::decode(include_bytes!("../assets/still-current.webp")).unwrap(),
+        )),
+    };
+    let lyrics = sample_lyrics();
+    let line_lyrics = crate::timing::lrc("[00:12.00]When the morning finds the shore\n[00:16.00]");
+    let rows = [Row {
+        title: "Glass Signal".into(),
+        artist: "Ultratone Sessions".into(),
+    }];
+    let empty = Lyrics::default();
+    let base = Frame {
+        width: W as f32,
+        height: H as f32,
+        time: 0.0,
+        motion: 0.0,
+        disc_angle: 0.0,
+        signal: Signal::default(),
+        track: Some(&track),
+        lyrics: &empty,
+        queued: &rows,
+        queue_note: "",
+        recently_played: false,
+        overlay_opacity: 0.0,
+        loading: false,
+        offline: false,
+        thumbnails: &[],
+        queue_thumbnails: &[],
+    };
+    let mut capture = |frame: &Frame, template| {
+        painter.begin([0.022, 0.018, 0.035]);
+        draw(&mut painter, frame, template);
+        painter.end().unwrap();
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4).to_vec()
+        }
+    };
+    for (index, &(template, name, _)) in TEMPLATES.iter().enumerate() {
+        let mut previous = Vec::new();
+        for t in [12.2_f32, 13.45] {
+            let frame = Frame {
+                time: t.into(),
+                motion: t,
+                disc_angle: t * 0.34,
+                signal: Signal::sample(t),
+                lyrics: if index == 0 { &line_lyrics } else { &lyrics },
+                overlay_opacity: if t < 13.0 { 0.5 } else { 1.0 },
+                ..base
+            };
+            let rgb: Vec<u8> = capture(&frame, template)
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect();
+            if !previous.is_empty() {
+                let changed = rgb
+                    .iter()
+                    .zip(&previous)
+                    .filter(|(a, b)| a.abs_diff(**b) > 12)
+                    .count();
+                assert!(
+                    changed > 1200,
+                    "{name}: only {changed} color components changed between cues"
+                );
+                if index == 0 {
+                    // Compare only the lyric area, clear of the spectrum and background motion.
+                    let lyric_changes: usize = (H / 4..H * 2 / 5)
+                        .map(|y| {
+                            let row = y * W * 3;
+                            let area = row + W * 7 / 20 * 3;
+                            rgb[row..area]
+                                .iter()
+                                .zip(&previous[row..area])
+                                .filter(|(a, b)| a.abs_diff(**b) > 24)
+                                .count()
+                        })
+                        .sum();
+                    assert!(lyric_changes > 250, "Estimated words did not animate");
+                }
+                if let Some(folder) = &outputs {
+                    std::fs::create_dir_all(folder).unwrap();
+                    image::save_buffer(
+                        folder.join(format!("template-{}.png", index + 1)),
+                        &rgb,
+                        W as u32,
+                        H as u32,
+                        image::ColorType::Rgb8,
+                    )
+                    .unwrap();
+                }
+            }
+            previous = rgb;
+        }
+
+        let [idle, fading, shown] = [0.0, 0.5, 1.0].map(|overlay_opacity| {
+            capture(
+                &Frame {
+                    overlay_opacity,
+                    ..base
+                },
+                template,
+            )
+        });
+        let center_x = ((if template == 0 { 0.23 } else { 0.5 }) * W as f32) as usize;
+        let center_y = ((if template == 0 { 0.32 } else { 0.52 }) * H as f32) as usize;
+        for (top, bottom) in [
+            (center_y - 16, center_y + 17),
+            (center_y + 29, center_y + 45),
+        ] {
+            let distance = |image: &[u8]| -> u64 {
+                (top..bottom)
+                    .map(|y| {
+                        let start = (y * W + center_x - 145) * 4;
+                        let end = (y * W + center_x + 145) * 4;
+                        idle[start..end]
+                            .iter()
+                            .zip(&image[start..end])
+                            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                            .sum::<u64>()
+                    })
+                    .sum()
+            };
+            let partial = distance(&fading);
+            let full = distance(&shown);
+            assert!(
+                partial > 2000 && partial < full,
+                "{name}: missing title or lyrics notice fade"
+            );
+        }
+    }
+    drop(painter);
+    unsafe {
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+    }
+}
