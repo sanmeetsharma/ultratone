@@ -436,10 +436,30 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
     });
 }
 
+fn fold_latin(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'ē' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' => 'u',
+        'ñ' | 'ń' => 'n',
+        'ç' | 'ć' | 'č' => 'c',
+        'ý' | 'ÿ' => 'y',
+        'ž' | 'ź' | 'ż' => 'z',
+        'š' | 'ś' => 's',
+        'ř' => 'r',
+        'ł' => 'l',
+        _ => c,
+    }
+}
+
 pub(crate) fn normalized(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_alphanumeric())
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
         .flat_map(char::to_lowercase)
+        .map(fold_latin)
+        .filter(|c| c.is_alphanumeric())
         .collect()
 }
 
@@ -523,45 +543,114 @@ fn catalog_identity(row: &Row) -> Row {
     }
 }
 
+fn strip_feature_tags(title: &str) -> &str {
+    let mut current = title.trim();
+    while let Some(at) = current.rfind(['(', '[']) {
+        let inner = current[at..]
+            .trim_matches(['(', ')', '[', ']'])
+            .trim()
+            .to_ascii_lowercase();
+        if ["feat.", "feat ", "ft.", "ft ", "featuring ", "with "]
+            .iter()
+            .any(|prefix| inner.starts_with(prefix))
+        {
+            current = current[..at].trim_end();
+        } else {
+            break;
+        }
+    }
+    let lower = current.to_ascii_lowercase();
+    for sep in [" - feat. ", " - ft. ", " - with ", " feat. ", " ft. "] {
+        if let Some(pos) = lower.find(sep) {
+            current = current[..pos].trim_end();
+            break;
+        }
+    }
+    current
+}
+
 fn lead_credit(artist: &str) -> &str {
-    [";", " feat. ", " feat ", " ft. ", " featuring "]
+    let lower = artist.to_ascii_lowercase();
+    [";", "/", " feat. ", " feat ", " ft. ", " featuring ", " with "]
         .iter()
-        .filter_map(|split| artist.find(split))
+        .filter_map(|split| lower.find(split))
         .min()
         .map_or(artist, |end| &artist[..end])
         .trim()
 }
 
+fn primary_artist(artist: &str) -> &str {
+    let lead = lead_credit(artist);
+    if let Some((head, tail)) = lead.split_once(',') {
+        let after = tail.trim_start().to_ascii_lowercase();
+        if !head.trim().is_empty() && !after.starts_with("the ") && !after.starts_with("wind") {
+            return head.trim();
+        }
+    }
+    lead
+}
+
+fn title_match(item_title: &str, track_title: &str) -> Option<u8> {
+    let exact_item = normalized(item_title);
+    let exact_track = normalized(track_title);
+    if exact_track.is_empty() {
+        return None;
+    }
+    if exact_item == exact_track {
+        return Some(0);
+    }
+    let core_item = normalized(strip_feature_tags(item_title));
+    let core_track = normalized(strip_feature_tags(track_title));
+    (!core_track.is_empty() && core_item == core_track).then_some(1)
+}
+
+fn artist_match(item_artist: &str, track_artist: &str) -> Option<u8> {
+    let exact_track = normalized(track_artist);
+    if exact_track.is_empty() {
+        return Some(0);
+    }
+    let exact_item = normalized(item_artist);
+    if exact_item == exact_track
+        || normalized(lead_credit(item_artist)) == normalized(lead_credit(track_artist))
+    {
+        return Some(0);
+    }
+    let prim_item = normalized(primary_artist(item_artist));
+    let prim_track = normalized(primary_artist(track_artist));
+    (!prim_track.is_empty() && prim_item == prim_track).then_some(1)
+}
+
 fn matching_rows<'a>(rows: &'a Value, track: &Track) -> Vec<&'a Value> {
-    let title = normalized(&track.row.title);
-    let artist = normalized(lead_credit(&track.row.artist.to_lowercase()));
     let album = normalized(&track.album);
-    let mut hits: Vec<_> = rows
+    let mut ranked: Vec<_> = rows
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| {
-            normalized(item["trackName"].as_str().unwrap_or("")) == title
-                && normalized(lead_credit(
-                    &item["artistName"].as_str().unwrap_or("").to_lowercase(),
-                )) == artist
-                && (track.duration < 1.0
-                    || item["duration"]
-                        .as_f64()
-                        .is_some_and(|seconds| (seconds - track.duration).abs() <= 3.0))
+        .filter_map(|item| {
+            let t_rank = title_match(item["trackName"].as_str().unwrap_or(""), &track.row.title)?;
+            let a_rank = artist_match(
+                item["artistName"].as_str().unwrap_or(""),
+                &track.row.artist,
+            )?;
+            let duration_ok = track.duration < 1.0
+                || item["duration"]
+                    .as_f64()
+                    .is_some_and(|seconds| (seconds - track.duration).abs() < 8.0);
+            duration_ok.then_some((item, t_rank + a_rank))
         })
         .collect();
     let same_album = |item: &Value| {
         !album.is_empty() && normalized(item["albumName"].as_str().unwrap_or("")) == album
     };
-    if track.duration < 1.0 && hits.iter().any(|item| same_album(item)) {
-        // Before Windows publishes a duration, the album may be the only way
+    if track.duration < 1.0 && ranked.iter().any(|(item, _)| same_album(item)) {
+        // Before playback reports a duration, the album may be the only way
         // to distinguish a studio recording from a live version of the same title.
-        hits.retain(|item| same_album(item));
+        ranked.retain(|(item, _)| same_album(item));
     }
-    hits.sort_by_key(|item| {
+    ranked.sort_by_key(|(item, meta_rank)| {
         (
             item["hasWordSync"].as_bool() != Some(true),
+            *meta_rank,
             !same_album(item),
             if track.duration >= 1.0 {
                 ((item["duration"].as_f64().unwrap_or_default() - track.duration).abs() * 10.)
@@ -571,7 +660,7 @@ fn matching_rows<'a>(rows: &'a Value, track: &Track) -> Vec<&'a Value> {
             },
         )
     });
-    hits
+    ranked.into_iter().map(|(item, _)| item).collect()
 }
 
 fn catalog_lyrics(value: &Value, duration: f64) -> Lyrics {
@@ -592,87 +681,168 @@ fn catalog_lyrics(value: &Value, duration: f64) -> Lyrics {
 
 fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Error> {
     let read = |url: url::Url| -> Result<Value, ureq::Error> {
-        agent
-            .get(url.as_str())
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_json()
-    };
-    let search = |route: &str| {
-        let mut url = url::Url::parse("https://lrclib.net/api/")
-            .unwrap()
-            .join(route)
-            .unwrap();
-        url.query_pairs_mut()
-            .append_pair("track_name", &track.row.title)
-            .append_pair("artist_name", lead_credit(&track.row.artist.to_lowercase()));
-        read(url)
-    };
-    // Search the small metadata index first. Fetch complete lyrics only for the matching release.
-    let summary = match search("v2/search") {
-        Ok(value) if value.is_array() => Some(value),
-        Ok(_) | Err(ureq::Error::StatusCode(404 | 405)) => None,
-        Err(error) => return Err(error),
-    };
-    let rows = match summary {
-        Some(rows) => rows,
-        None => search("search")?,
+        match agent.get(url.as_str()).call() {
+            Ok(mut response) => response
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_json(),
+            Err(ureq::Error::StatusCode(404)) => Ok(Value::Null),
+            Err(error) => Err(error),
+        }
     };
     let mut fallback = Lyrics::default();
-    for row in matching_rows(&rows, track).into_iter().take(5) {
-        if row["instrumental"].as_bool() == Some(true) {
-            continue;
-        }
-        if fallback.has_lines() && row["hasWordSync"].as_bool() == Some(false) {
-            break;
-        }
-        let record;
-        let data = if row["lyricsfile"].is_string() || row["syncedLyrics"].is_string() {
-            row
-        } else if let Some(id) = row["id"].as_u64() {
-            let url = url::Url::parse(&format!("https://lrclib.net/api/get/{id}")).unwrap();
-            match read(url) {
-                Ok(value) => {
-                    record = value;
-                    &record
-                }
-                Err(ureq::Error::StatusCode(404)) => continue,
-                Err(error) if !fallback.has_lines() => return Err(error),
-                Err(_) => break,
+
+    // 1. Exact record lookup (/api/get), matching the previous Electron lyrics provider.
+    if !track.row.title.is_empty() && !track.row.artist.is_empty() {
+        let mut exact_url = url::Url::parse("https://lrclib.net/api/get").unwrap();
+        {
+            let mut pairs = exact_url.query_pairs_mut();
+            pairs
+                .append_pair("track_name", &track.row.title)
+                .append_pair("artist_name", primary_artist(&track.row.artist));
+            if !track.album.is_empty() {
+                pairs.append_pair("album_name", &track.album);
             }
-        } else {
-            continue;
-        };
-        let duration = data["duration"].as_f64().unwrap_or(track.duration);
-        let lyrics = catalog_lyrics(data, duration);
-        if !lyrics.lines.is_empty() {
-            return Ok(lyrics);
+            if track.duration >= 1.0 {
+                pairs.append_pair("duration", &track.duration.round().to_string());
+            }
         }
-        if !fallback.has_lines() {
-            fallback = lyrics;
+        if let Ok(exact) = read(exact_url) {
+            if exact.is_object() && exact["instrumental"].as_bool() != Some(true) {
+                let dur = exact["duration"].as_f64().unwrap_or(track.duration);
+                let lyrics = catalog_lyrics(&exact, dur);
+                if exact["hasWordSync"].as_bool() == Some(true) && !lyrics.lines.is_empty() {
+                    return Ok(lyrics);
+                }
+                if !lyrics.lines.is_empty() {
+                    return Ok(lyrics);
+                }
+                if lyrics.has_lines() {
+                    fallback = lyrics;
+                }
+            }
         }
     }
+
+    let run_search = |fallback: &mut Lyrics,
+                      title_q: &str,
+                      artist_q: Option<&str>,
+                      q_free: Option<&str>|
+     -> Result<(Option<Lyrics>, bool), ureq::Error> {
+        let build_url = |route: &str| {
+            let mut url = url::Url::parse("https://lrclib.net/api/")
+                .unwrap()
+                .join(route)
+                .unwrap();
+            let mut pairs = url.query_pairs_mut();
+            if let Some(q) = q_free {
+                pairs.append_pair("q", q);
+            } else {
+                pairs.append_pair("track_name", title_q);
+                if let Some(artist) = artist_q.filter(|a| !a.is_empty()) {
+                    pairs.append_pair("artist_name", artist);
+                }
+            }
+            drop(pairs);
+            url
+        };
+        let rows = match read(build_url("search")) {
+            Ok(v) if v.is_array() => v,
+            Ok(_) => read(build_url("v2/search"))?,
+            Err(ureq::Error::StatusCode(405)) => read(build_url("v2/search"))?,
+            Err(err) => return Err(err),
+        };
+        let candidates = matching_rows(&rows, track);
+        let any_matched = !candidates.is_empty();
+        for row in candidates.into_iter().take(6) {
+            if row["instrumental"].as_bool() == Some(true) {
+                continue;
+            }
+            if fallback.has_lines() && row["hasWordSync"].as_bool() == Some(false) {
+                break;
+            }
+            let record;
+            let data = if row["lyricsfile"].is_string() || row["syncedLyrics"].is_string() {
+                row
+            } else if let Some(id) = row["id"].as_u64() {
+                let url = url::Url::parse(&format!("https://lrclib.net/api/get/{id}")).unwrap();
+                match read(url) {
+                    Ok(value) if value.is_object() => {
+                        record = value;
+                        &record
+                    }
+                    Ok(_) => continue,
+                    Err(error) if !fallback.has_lines() => return Err(error),
+                    Err(_) => break,
+                }
+            } else {
+                continue;
+            };
+            let duration = data["duration"].as_f64().unwrap_or(track.duration);
+            let lyrics = catalog_lyrics(data, duration);
+            if !lyrics.lines.is_empty() {
+                return Ok((Some(lyrics), true));
+            }
+            if !fallback.has_lines() && lyrics.has_lines() {
+                *fallback = lyrics;
+            }
+        }
+        Ok((None, any_matched))
+    };
+
+    // 2. Primary search using LRCLIB search (or v2/search fallback).
+    let primary = primary_artist(&track.row.artist);
+    let (found, matched) = run_search(&mut fallback, &track.row.title, Some(primary), None)?;
+    if let Some(word_synced) = found {
+        return Ok(word_synced);
+    }
+
+    // 3. Fallback search stripping "(feat. ...)" / "(with ...)" when LRCLIB indexes the bare title.
+    let core_title = strip_feature_tags(&track.row.title);
+    if !core_title.is_empty() && (core_title != track.row.title || !matched) {
+        if let Ok((found2, matched2)) = run_search(&mut fallback, core_title, Some(primary), None) {
+            if let Some(word_synced) = found2 {
+                return Ok(word_synced);
+            }
+            if !matched && !matched2 && !fallback.has_lines() && !primary.is_empty() {
+                let query = format!("{primary} {core_title}");
+                if let Ok((found3, _)) = run_search(&mut fallback, "", None, Some(&query)) {
+                    if let Some(word_synced) = found3 {
+                        return Ok(word_synced);
+                    }
+                }
+            }
+        }
+    } else if !matched && !fallback.has_lines() && !primary.is_empty() {
+        let query = format!("{primary} {}", track.row.title);
+        if let Ok((found3, _)) = run_search(&mut fallback, "", None, Some(&query)) {
+            if let Some(word_synced) = found3 {
+                return Ok(word_synced);
+            }
+        }
+    }
+
     Ok(fallback)
 }
 
-fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
-    if track.duration < 2.0 {
-        return None;
-    }
+fn unison_query(agent: &ureq::Agent, title: &str, artist: &str, track: &Track) -> Option<Lyrics> {
     let mut request = url::Url::parse("https://unison.betterlyrics.org/lyrics").ok()?;
     let length = track.duration.round().to_string();
     request.query_pairs_mut().extend_pairs([
-        ("song", track.row.title.as_str()),
-        ("artist", track.row.artist.as_str()),
+        ("song", title),
+        ("artist", artist),
         ("duration", &length),
     ]);
     let response: Value = agent
         .get(request.as_str())
         .header(
             "User-Agent",
-            "Ultratone/2.0 (Windows word-synced visualizer)",
+            concat!(
+                "Ultratone/",
+                env!("CARGO_PKG_VERSION"),
+                " (word-synced visualizer)"
+            ),
         )
         .call()
         .ok()?
@@ -687,7 +857,7 @@ fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
             .as_str()
             .or(data["matchedBy"].as_str())
             == Some("linked_video")
-        || normalized(data["song"].as_str()?) != normalized(&track.row.title)
+        || title_match(data["song"].as_str()?, &track.row.title).is_none()
     {
         return None;
     }
@@ -731,6 +901,21 @@ fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
         },
     ];
     Some(lyrics)
+}
+
+fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
+    if track.duration < 2.0 {
+        return None;
+    }
+    if let Some(found) = unison_query(agent, &track.row.title, &track.row.artist, track) {
+        return Some(found);
+    }
+    let core = strip_feature_tags(&track.row.title);
+    let prim = primary_artist(&track.row.artist);
+    if core != track.row.title || prim != track.row.artist {
+        return unison_query(agent, core, prim, track);
+    }
+    None
 }
 
 pub type LyricRequests = Arc<Mutex<Option<Track>>>;
@@ -803,7 +988,7 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
                             lyrics.clone(),
                             Instant::now(),
                         ));
-                        if cache.len() > 16 {
+                        if cache.len() > 64 {
                             cache.pop_front();
                         }
                     }
@@ -860,6 +1045,59 @@ mod tests {
     }
 
     #[test]
+    fn matches_four_second_offset_and_multi_artist_tracks_preferring_word_sync() {
+        let track = Track {
+            id: "omh".into(),
+            row: Row {
+                title: "One More Hour".into(),
+                artist: "Tame Impala".into(),
+            },
+            album: "The Slow Rush".into(),
+            duration: 429.0,
+            position: Position::default(),
+            spotify: true,
+            art: None,
+        };
+        let rows = json!([
+            {"id":18980223,"trackName":"One More Hour","artistName":"Tame Impala","albumName":"The Slow Rush","duration":428.1,"hasWordSync":false},
+            {"id":6656713,"trackName":"One More Hour","artistName":"Tame Impala","albumName":"tameimpalaVEVO","duration":433.0,"hasWordSync":true},
+            {"id":999,"trackName":"One More Hour","artistName":"Tame Impala","albumName":"Live","duration":441.0,"hasWordSync":true}
+        ]);
+        let matched: Vec<_> = matching_rows(&rows, &track)
+            .into_iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        // 433.0s word-sync (+4s < 8s) beats 428.1s line-only, while +12s is rejected.
+        assert_eq!(matched, vec![6656713, 18980223]);
+
+        let dracula = Track {
+            id: "drac".into(),
+            row: Row {
+                title: "Dracula (with JENNIE)".into(),
+                artist: "Tame Impala, JENNIE".into(),
+            },
+            album: "Dracula (with JENNIE)".into(),
+            duration: 206.0,
+            position: Position::default(),
+            spotify: true,
+            art: None,
+        };
+        let drac_rows = json!([
+            {"id":41094600,"trackName":"Dracula (with JENNIE)","artistName":"Tame Impala","albumName":"Garde la pêche !","duration":209.0,"hasWordSync":true},
+            {"id":41090517,"trackName":"Dracula","artistName":"Tame Impala/JENNIE","albumName":"Dracula (with JENNIE)","duration":210.0,"hasWordSync":true}
+        ]);
+        let drac_ids: Vec<_> = matching_rows(&drac_rows, &dracula)
+            .into_iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        // Both match with hasWordSync + rank 1; matching album ("Dracula (with JENNIE)") wins.
+        assert_eq!(drac_ids, vec![41090517, 41094600]);
+        assert_eq!(primary_artist("Tyler, The Creator"), "Tyler, The Creator");
+        assert_eq!(primary_artist("Don Toliver, Tame Impala, FKA twigs"), "Don Toliver");
+        assert_eq!(normalized("Beyoncé & Rosalía"), "beyoncerosalia");
+    }
+
+    #[test]
     fn browser_metadata_and_line_only_catalog_records() {
         let row = catalog_identity(&Row {
             title: "Tame Impala - Reality In Motion (Official Audio)".into(),
@@ -899,8 +1137,11 @@ mod tests {
         let agent = crate::http_agent();
         for (title, artist, album, duration) in [
             ("Lovers Rock", "TV Girl", "French Exit", 213.7),
-            ("Reality In Motion", "Tame Impala", "Currents", 252.6),
-            ("One More Hour", "Tame Impala", "The Slow Rush", 432.8),
+            ("Reality In Motion", "Tame Impala", "Currents", 248.0),
+            ("One More Hour", "Tame Impala", "The Slow Rush", 429.0),
+            ("Breathe Deeper", "Tame Impala", "The Slow Rush", 369.0),
+            ("Loser", "Tame Impala", "Deadbeat", 219.0),
+            ("Dracula (with JENNIE)", "Tame Impala, JENNIE", "Dracula (with JENNIE)", 206.0),
             ("Ride", "Twenty One Pilots", "Blurryface", 214.5),
             ("Redbone", "Childish Gambino", "Awaken, My Love!", 326.9),
             ("Sweater Weather", "The Neighbourhood", "I Love You.", 240.4),
