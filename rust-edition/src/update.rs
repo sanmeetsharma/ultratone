@@ -23,6 +23,8 @@ const HIDDEN: u32 = 0x08000000;
 #[derive(Clone)]
 pub struct Release {
     tag: String,
+    asset: String,
+    installer: bool,
     digest: String,
     size: u64,
 }
@@ -97,6 +99,23 @@ fn current_version() -> [u64; 4] {
     .expect("numeric build version")
 }
 
+fn is_installer_asset(name: &str) -> bool {
+    name.starts_with("Ultratone-Setup-") && name.ends_with(".exe") && !name.contains(['/', '\\'])
+}
+
+fn pick_asset(assets: Vec<Asset>) -> Option<(Asset, bool)> {
+    let mut portable = None;
+    for asset in assets {
+        if is_installer_asset(&asset.name) {
+            return Some((asset, true));
+        }
+        if asset.name == "Ultratone.exe" && portable.is_none() {
+            portable = Some(asset);
+        }
+    }
+    portable.map(|asset| (asset, false))
+}
+
 fn latest() -> Result<Option<Release>, &'static str> {
     let mut reply = match crate::http_agent()
         .get(API)
@@ -115,11 +134,8 @@ fn latest() -> Result<Option<Release>, &'static str> {
     if version(&tag).is_none_or(|new| new <= current_version()) {
         return Ok(None);
     }
-    let asset = published
-        .assets
-        .into_iter()
-        .find(|item| item.name == "Ultratone.exe")
-        .ok_or("The release has no Windows installer yet.")?;
+    let (asset, installer) =
+        pick_asset(published.assets).ok_or("The release has no Windows installer yet.")?;
     let digest = asset
         .digest
         .as_deref()
@@ -131,6 +147,8 @@ fn latest() -> Result<Option<Release>, &'static str> {
     }
     Ok(Some(Release {
         tag,
+        asset: asset.name,
+        installer,
         digest: digest.to_owned(),
         size: asset.size,
     }))
@@ -161,7 +179,7 @@ fn worker(task: impl FnOnce() -> State + Send + 'static) -> Receiver<State> {
 
 fn stage(release: Release) -> Result<(), String> {
     let mut reply = crate::http_agent_with_timeout(60)
-        .get(format!("{DOWNLOAD}/{}/Ultratone.exe", release.tag))
+        .get(format!("{DOWNLOAD}/{}/{}", release.tag, release.asset))
         .call()
         .map_err(|_| "Couldn’t download the update from GitHub.")?;
     let mut bytes = Vec::with_capacity(release.size as usize);
@@ -177,7 +195,13 @@ fn stage(release: Release) -> Result<(), String> {
         return Err("The update didn’t match the GitHub checksum.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe.parent().ok_or("Couldn’t find the Ultratone folder.")?;
+    let root = if release.installer {
+        std::env::temp_dir()
+    } else {
+        exe.parent()
+            .ok_or("Couldn’t find the Ultratone folder.")?
+            .to_path_buf()
+    };
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     let ticket = root.join(format!(
@@ -187,14 +211,25 @@ fn stage(release: Release) -> Result<(), String> {
     fs::create_dir(&ticket).map_err(|_| "Choose a writable folder for Ultratone and try again.")?;
     let result = (|| {
         let helper = ticket.join("helper.exe");
-        fs::write(ticket.join("new.exe"), bytes)?;
         fs::copy(&exe, &helper)?;
-        Command::new(helper)
-            .creation_flags(HIDDEN)
-            .arg("--apply-update")
-            .arg(std::process::id().to_string())
-            .arg(&exe)
-            .spawn()?;
+        if release.installer {
+            let setup = ticket.join("setup.exe");
+            fs::write(&setup, bytes)?;
+            Command::new(helper)
+                .creation_flags(HIDDEN)
+                .arg("--apply-setup")
+                .arg(std::process::id().to_string())
+                .arg(&setup)
+                .spawn()?;
+        } else {
+            fs::write(ticket.join("new.exe"), bytes)?;
+            Command::new(helper)
+                .creation_flags(HIDDEN)
+                .arg("--apply-update")
+                .arg(std::process::id().to_string())
+                .arg(&exe)
+                .spawn()?;
+        }
         Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
@@ -206,6 +241,11 @@ fn stage(release: Release) -> Result<(), String> {
 pub fn apply_args() -> Option<Result<(), String>> {
     let mut args = std::env::args_os().skip(1);
     match args.next()?.to_str()? {
+        "--apply-setup" => {
+            let parent = args.next()?.to_str()?.parse().ok()?;
+            let setup = PathBuf::from(args.next()?);
+            Some(apply_setup(parent, &setup))
+        }
         "--apply-update" => {
             let parent = args.next()?.to_str()?.parse().ok()?;
             let exe = PathBuf::from(args.next()?);
@@ -229,12 +269,35 @@ pub fn apply_args() -> Option<Result<(), String>> {
     }
 }
 
+pub fn sweep_stale() {
+    let mut roots = vec![std::env::temp_dir()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && valid_ticket_dir(&path) {
+                cleanup(&path);
+            }
+        }
+    }
+}
+
+fn valid_ticket_dir(ticket: &Path) -> bool {
+    ticket
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with(".ultratone-update-"))
+}
+
 fn valid_ticket(ticket: &Path, exe: &Path) -> bool {
-    ticket.parent() == exe.parent()
-        && ticket
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with(".ultratone-update-"))
+    ticket.parent() == exe.parent() && valid_ticket_dir(ticket)
 }
 
 fn wait_for(pid: u32) -> bool {
@@ -246,6 +309,36 @@ fn wait_for(pid: u32) -> bool {
         let _ = CloseHandle(handle);
         done
     }
+}
+
+fn apply_setup(parent: u32, setup: &Path) -> Result<(), String> {
+    let helper = std::env::current_exe().map_err(|e| e.to_string())?;
+    let ticket = helper
+        .parent()
+        .filter(|dir| {
+            setup.parent() == Some(*dir)
+                && setup.file_name() == Some(OsStr::new("setup.exe"))
+                && valid_ticket_dir(dir)
+        })
+        .ok_or("Invalid update location.")?;
+    if !wait_for(parent) {
+        return Err("Ultratone is still running. Close it and try again.".into());
+    }
+    let status = Command::new(setup)
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/relaunch=1",
+        ])
+        .status()
+        .map_err(|e| format!("Couldn’t launch the installer. {e}"))?;
+    cleanup(ticket);
+    if !status.success() {
+        return Err(format!("Installer exited with status {status}."));
+    }
+    Ok(())
 }
 
 fn apply(parent: u32, exe: &Path) -> Result<(), String> {
@@ -280,7 +373,7 @@ fn apply(parent: u32, exe: &Path) -> Result<(), String> {
 }
 
 fn cleanup(ticket: &Path) {
-    for name in ["new.exe", "helper.exe", "backup.exe"] {
+    for name in ["new.exe", "helper.exe", "backup.exe", "setup.exe"] {
         let _ = fs::remove_file(ticket.join(name));
     }
     let _ = fs::remove_dir(ticket);
@@ -295,5 +388,38 @@ mod tests {
         assert!(version("v2.2.2-build.12") > version("v2.2.2-build.9"));
         assert!(version("v2.3.0") > version("v2.2.9-build.40"));
         assert_eq!(version("v2.2.2/invalid"), None);
+    }
+
+    #[test]
+    fn pick_asset_prefers_setup_installer_over_loose_exe() {
+        let assets = vec![
+            Asset {
+                name: "../Ultratone-Setup-evil.exe".into(),
+                digest: None,
+                size: 100,
+            },
+            Asset {
+                name: "Ultratone.exe".into(),
+                digest: None,
+                size: 200,
+            },
+            Asset {
+                name: "Ultratone-Setup-2.2.4.exe".into(),
+                digest: None,
+                size: 300,
+            },
+        ];
+        let (picked, installer) = pick_asset(assets).expect("asset");
+        assert!(installer);
+        assert_eq!(picked.name, "Ultratone-Setup-2.2.4.exe");
+
+        let (fallback, installer) = pick_asset(vec![Asset {
+            name: "Ultratone.exe".into(),
+            digest: None,
+            size: 200,
+        }])
+        .expect("fallback");
+        assert!(!installer);
+        assert_eq!(fallback.name, "Ultratone.exe");
     }
 }

@@ -1,16 +1,16 @@
 # Ultratone 2.2.3
 
-Ultratone is a native Windows visualizer built in Rust with Direct2D, DirectWrite, WASAPI, and Windows Media Session controls. It runs as a portable executable on 64-bit Windows 11.
+Ultratone is a native Windows visualizer built in Rust with Direct2D, DirectWrite, WASAPI, and Windows Media Session controls. It installs as a lightweight desktop app on 64-bit Windows 11.
 
 ## Use Ultratone
 
-Extract the ZIP and open **Ultratone.exe**. It opens full-screen over the taskbar. Use **Settings** or **Esc** to choose a template, switch Record’s wallpaper, select the audio source, or toggle hardware acceleration. Use **Back to scene** or **Esc** to close Settings. **Alt+Tab** returns to other apps and **Alt+F4** closes Ultratone.
+Run **Ultratone-Setup-<version>.exe** to install the native Rust app into **%LOCALAPPDATA%\Programs\Ultratone**, register **Ultratone** in the Start Menu and Windows Installed apps (cleaning up any older Electron 1.x installation in place), and open **Ultratone**. It opens full-screen over the taskbar. Use **Settings** or **Esc** to choose a template, switch Record’s wallpaper, select the audio source, or toggle hardware acceleration. Use **Back to scene** or **Esc** to close Settings. **Alt+Tab** returns to other apps and **Alt+F4** closes Ultratone.
 
 Move the pointer to reveal the Settings shortcut, Record’s player, and any lyrics status message. They fade after five seconds of pointer inactivity. Use **Exit** in Settings to close Ultratone.
 
 Record lets you switch in **Settings** between two animated *Tame Impala* workshop wallpapers: **The Slow Rush** (artwork by Neil Krug with sand flow and pulsing highlights) and **Currents** (looping 3D chrome and wave animation). The frame lighting and center disc share the same bass trigger.
 
-Ultratone checks GitHub Releases at startup. Open **Settings** to check again or choose **Install update** when it offers a newer build. The app verifies the download, replaces its executable, and reopens with your saved settings. To upgrade from an older build without this button, close it and open the executable from the new ZIP.
+Ultratone checks GitHub Releases at startup. Open **Settings** to check again or choose **Install update** when it offers a newer build. The app verifies the download checksum, runs the new installer silently, and reopens with your saved settings. To upgrade from an older portable build manually, run the new **Ultratone-Setup-<version>.exe** installer.
 
 Hardware acceleration is on for new installations. The toggle takes effect immediately. GPU rendering falls back to software when a hardware target is unavailable.
 
@@ -45,7 +45,7 @@ To report a problem, send the **template number**, the **audio source**, and the
 
 ## Build
 
-Use a 64-bit Windows Rust toolchain with the Windows SDK and Visual C++ linker. From this folder:
+Use a 64-bit Windows Rust toolchain with the Windows SDK and Visual C++ linker (and [Inno Setup 6](https://jrsoftware.org/isinfo.php) to compile `installer.iss`). From this folder:
 
 ```powershell
 cargo test --locked
@@ -53,6 +53,6 @@ cargo build --locked --release
 .\package.ps1
 ```
 
-With the GNU Windows toolchain, use a MinGW-w64 linker. Portable LLVM-MinGW may require setting **RUSTFLAGS** to **-C link-self-contained=yes**.
+Pass `-RequireInstaller` to `.\package.ps1` to fail if `ISCC.exe` is not installed. With the GNU Windows toolchain, use a MinGW-w64 linker. Portable LLVM-MinGW may require setting **RUSTFLAGS** to **-C link-self-contained=yes**.
 
-Pushes to `main` build and test the Windows app in GitHub Actions. Each successful build publishes a new release with its executable and portable ZIP. The release number uses the Cargo version and the workflow run number.
+Pushes to `main` build and test the Windows app in GitHub Actions and install Inno Setup 6 to build the installer. Each successful build publishes a new GitHub Release with `Ultratone-Setup-<version>.exe`. The release number uses the Cargo version and the workflow run number.

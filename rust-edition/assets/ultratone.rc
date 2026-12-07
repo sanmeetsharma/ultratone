@@ -1,1 +1,32 @@
+#include <winver.h>
+
 101 ICON "ultratone.ico"
+1 24 "ultratone.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     2,2,3,0
+PRODUCTVERSION  2,2,3,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Sanmeet Sharma"
+            VALUE "FileDescription",  "Ultratone"
+            VALUE "FileVersion",      "2.2.3"
+            VALUE "InternalName",     "Ultratone"
+            VALUE "OriginalFilename", "Ultratone.exe"
+            VALUE "ProductName",      "Ultratone"
+            VALUE "ProductVersion",   "2.2.3"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

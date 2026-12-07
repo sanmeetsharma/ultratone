@@ -36,7 +36,10 @@ use timing::{Lyrics, Position};
 use windows::{
     core::{w, Error, Result},
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
+        Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT,
+            WAIT_FAILED, WPARAM,
+        },
         Graphics::Gdi::{
             BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect,
             MonitorFromPoint, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
@@ -49,13 +52,15 @@ use windows::{
             },
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                INFINITE, TIMER_ALL_ACCESS,
+                CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
             },
         },
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-            Shell::{ITaskbarList2, ShellExecuteW, TaskbarList},
+            Shell::{
+                ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, TaskbarList,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -1283,11 +1288,23 @@ unsafe fn pump(window: HWND, app: *const App) -> Result<()> {
 
 fn run() -> Result<()> {
     unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("SanmeetSharma.Ultratone"));
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mutex = CreateMutexW(None, false, w!("Local\\Ultratone.Native.Mutex"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(active) = FindWindowW(CLASS, None) {
+                let _ = ShowWindow(active, SW_RESTORE);
+                let _ = SetForegroundWindow(active);
+            }
+            let _ = CloseHandle(mutex);
+            return Ok(());
+        }
+        update::sweep_stale();
         let instance = GetModuleHandleW(None)?;
         if let Ok(active) = FindWindowW(CLASS, None) {
             let _ = ShowWindow(active, SW_RESTORE);
             let _ = SetForegroundWindow(active);
+            let _ = CloseHandle(mutex);
             return Ok(());
         }
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -1303,6 +1320,7 @@ fn run() -> Result<()> {
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
+            let _ = CloseHandle(mutex);
             return Err(Error::from_thread());
         }
         let directory = std::env::var_os("LOCALAPPDATA")
@@ -1339,6 +1357,7 @@ fn run() -> Result<()> {
         let result = pump(window, &raw const *app);
         drop(app);
         CoUninitialize();
+        let _ = CloseHandle(mutex);
         result
     }
 }

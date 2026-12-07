@@ -18,6 +18,13 @@ jobs:
       ULTRATONE_BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and !(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Build and test
         shell: pwsh
         working-directory: rust-edition
@@ -26,7 +33,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable build --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./package.ps1
+          ./package.ps1 -RequireInstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Publish release
         shell: pwsh
         working-directory: rust-edition
@@ -37,7 +45,6 @@ jobs:
           $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
           if (!$version) { throw 'Missing numeric Cargo package version.' }
           $tag = "v$version-build.$env:ULTRATONE_BUILD"
-          $exe = "release/portable-$version/Ultratone.exe"
-          $archive = "release/Ultratone Rust $version.zip"
-          gh release create $tag $exe $archive --target $env:ULTRATONE_COMMIT --latest --title "Ultratone $version (build $env:ULTRATONE_BUILD)" --generate-notes
+          $installer = "release/Ultratone-Setup-$version.exe"
+          gh release create $tag $installer --target $env:ULTRATONE_COMMIT --latest --title "Ultratone $version (build $env:ULTRATONE_BUILD)" --generate-notes
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
