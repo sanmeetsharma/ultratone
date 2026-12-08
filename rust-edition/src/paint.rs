@@ -550,61 +550,37 @@ impl Painter {
         bass: f32,
         color: Color,
     ) {
-        use std::f32::consts::{FRAC_PI_2, PI};
         let short = width.min(height).max(1.0);
-        let bw = ((width / short * 120.0).round() as u32).clamp(32, 260);
-        let bh = ((height / short * 120.0).round() as u32).clamp(32, 260);
+        let bw = ((width / short * 160.0).round() as u32).clamp(32, 360);
+        let bh = ((height / short * 160.0).round() as u32).clamp(32, 360);
         let center = center.rem_euclid(1.0);
         let span = span.clamp(0.12, 0.30);
         let bass = bass.clamp(0.0, 1.0);
 
-        let inset = (short * 0.0022).max(2.0);
-        let r_corner = (short * 0.028).max(inset + 4.0);
-        let tw = (width - 2.0 * r_corner).max(1.0);
-        let th = (height - 2.0 * r_corner).max(1.0);
-        let ca = FRAC_PI_2 * r_corner;
-        let perim = (2.0 * (tw + th) + 4.0 * ca).max(1.0);
+        let perim = (2.0 * (width + height)).max(1.0);
+        let f_top = width / perim;
+        let f_right = f_top + height / perim;
+        let f_bot = f_right + width / perim;
+        let half_span = span * 0.50;
+        let sigma = (span * 0.34).max(0.045);
+        let reach = 0.068 + bass * 0.068;
+        let decay = 0.020 + bass * 0.022;
 
-        let sample_pt = |u: f32, margin: f32| -> (f32, f32) {
-            let rad = (r_corner - margin).max(1.0);
-            let mut s = u.rem_euclid(1.0) * perim;
-            if s < tw {
-                return (r_corner + s, margin);
+        let sample_rect = |u: f32, margin: f32| -> (f32, f32) {
+            let s = u.rem_euclid(1.0);
+            if s < f_top {
+                let frac = s / f_top.max(1e-6);
+                (margin + frac * (width - 2.0 * margin), margin)
+            } else if s < f_right {
+                let frac = (s - f_top) / (f_right - f_top).max(1e-6);
+                (width - margin, margin + frac * (height - 2.0 * margin))
+            } else if s < f_bot {
+                let frac = (s - f_right) / (f_bot - f_right).max(1e-6);
+                (width - margin - frac * (width - 2.0 * margin), height - margin)
+            } else {
+                let frac = (s - f_bot) / (1.0 - f_bot).max(1e-6);
+                (margin, height - margin - frac * (height - 2.0 * margin))
             }
-            s -= tw;
-            if s < ca {
-                let a = -FRAC_PI_2 + (s / ca) * FRAC_PI_2;
-                let (sa, ca_v) = a.sin_cos();
-                return (width - r_corner + ca_v * rad, r_corner + sa * rad);
-            }
-            s -= ca;
-            if s < th {
-                return (width - margin, r_corner + s);
-            }
-            s -= th;
-            if s < ca {
-                let a = (s / ca) * FRAC_PI_2;
-                let (sa, ca_v) = a.sin_cos();
-                return (width - r_corner + ca_v * rad, height - r_corner + sa * rad);
-            }
-            s -= ca;
-            if s < tw {
-                return (width - r_corner - s, height - margin);
-            }
-            s -= tw;
-            if s < ca {
-                let a = FRAC_PI_2 + (s / ca) * FRAC_PI_2;
-                let (sa, ca_v) = a.sin_cos();
-                return (r_corner + ca_v * rad, height - r_corner + sa * rad);
-            }
-            s -= ca;
-            if s < th {
-                return (margin, height - r_corner - s);
-            }
-            s -= th;
-            let a = PI + (s / ca) * FRAC_PI_2;
-            let (sa, ca_v) = a.sin_cos();
-            (r_corner + ca_v * rad, r_corner + sa * rad)
         };
 
         if self
@@ -636,64 +612,56 @@ impl Painter {
             }
         }
 
-        // Smooth volumetric arc bloom integrated from Gaussian emitters along [center - half .. center + half].
-        // Using isotropic 2D Gaussians prevents rectangular L-inf corner bevel seams.
-        const EMITTERS: usize = 28;
-        let half_span = span * 0.50;
-        let arc_px = span * perim;
-        let ds = arc_px / (EMITTERS - 1) as f32;
-        let sigma_wide = (0.052 + 0.046 * bass) * short;
-        let sigma_rim = (0.014 + 0.008 * bass) * short;
-        let inv_2s2_wide = 1.0 / (2.0 * sigma_wide * sigma_wide);
-        let inv_2s2_rim = 1.0 / (2.0 * sigma_rim * sigma_rim);
-        let norm_wide = ds / ((2.0 * PI).sqrt() * sigma_wide);
-        let norm_rim = ds / ((2.0 * PI).sqrt() * sigma_rim);
-        let reach_px = sigma_wide * 3.1;
-
-        let mut emitters = [(0.0_f32, 0.0_f32, 0.0_f32); EMITTERS];
-        for (i, slot) in emitters.iter_mut().enumerate() {
-            let t = i as f32 / (EMITTERS - 1) as f32;
-            let u = center + (t - 0.5) * 2.0 * half_span;
-            let (ex, ey) = sample_pt(u, 0.0);
-            let env = (t * PI).sin().max(0.0).powf(1.55);
-            *slot = (ex, ey, env);
-        }
-
         let Some((_, _, bitmap, pixels)) = &mut self.arc_bloom else {
             return;
         };
-        let gain = 0.66 + 0.34 * bass;
+        let gain = 0.68 + 0.32 * bass;
+        let reach_px = reach * short;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let wall_weight = |d_px: f32, u: f32| -> (f32, f32) {
+            if d_px >= reach_px {
+                return (0.0, 0.0);
+            }
+            let delta = (u - center).rem_euclid(1.0);
+            let d_arc = delta.min(1.0 - delta);
+            let w_arc = (-d_arc * d_arc * inv_2s2).exp();
+            if w_arc < 0.004 {
+                return (0.0, 0.0);
+            }
+            let d = d_px / short;
+            let env = (1.0 - d / reach).clamp(0.0, 1.0);
+            let glow = (-d / decay).exp() * env * w_arc;
+            let core = (-d / 0.011).exp() * env * w_arc;
+            (glow, core)
+        };
+
         for py in 0..bh {
-            let y = (py as f32 + 0.5) * height / bh as f32;
+            let y = py as f32 * height / (bh - 1).max(1) as f32;
+            let dt = y;
+            let db = height - y;
+            let u_right = f_top + (y / height) * (f_right - f_top);
+            let u_left = f_bot + (1.0 - y / height) * (1.0 - f_bot);
             for px in 0..bw {
-                let x = (px as f32 + 0.5) * width / bw as f32;
+                let x = px as f32 * width / (bw - 1).max(1) as f32;
                 let out_idx = ((py * bw + px) as usize) * 4;
-                if x.min(width - x).min(y).min(height - y) > reach_px {
+                if x > reach_px && width - x > reach_px && dt > reach_px && db > reach_px {
                     pixels[out_idx..out_idx + 4].fill(0);
                     continue;
                 }
-                let mut wide_sum = 0.0_f32;
-                let mut rim_sum = 0.0_f32;
-                for &(ex, ey, env) in &emitters {
-                    if env <= 0.002 {
-                        continue;
-                    }
-                    let d2 = (x - ex) * (x - ex) + (y - ey) * (y - ey);
-                    if d2 > reach_px * reach_px {
-                        continue;
-                    }
-                    wide_sum += env * (-d2 * inv_2s2_wide).exp();
-                    rim_sum += env * (-d2 * inv_2s2_rim).exp();
-                }
-                let wide_val = 1.0 - (-1.45 * wide_sum * norm_wide).exp();
-                let rim_val = 1.0 - (-1.35 * rim_sum * norm_rim).exp();
-                let energy = (0.58 * wide_val + 0.54 * rim_val).clamp(0.0, 1.0);
-                let alpha = (energy * gain).clamp(0.0, 1.0);
+                let u_top = (x / width) * f_top;
+                let u_bot = f_right + (1.0 - x / width) * (f_bot - f_right);
+                let (gt, ct) = wall_weight(dt, u_top);
+                let (gr, cr) = wall_weight(width - x, u_right);
+                let (gb, cb) = wall_weight(db, u_bot);
+                let (gl, cl) = wall_weight(x, u_left);
+                let glow_e = 1.0 - (1.0 - gt) * (1.0 - gr) * (1.0 - gb) * (1.0 - gl);
+                let core_e = 1.0 - (1.0 - ct) * (1.0 - cr) * (1.0 - cb) * (1.0 - cl);
+                let alpha = (glow_e * gain).clamp(0.0, 1.0);
                 if alpha < 0.003 {
                     pixels[out_idx..out_idx + 4].fill(0);
                     continue;
                 }
-                let hot = (0.52 * rim_val).clamp(0.0, 0.72);
+                let hot = (0.56 * core_e).clamp(0.0, 0.72);
                 let tone = blend(color, WHITE, hot);
                 let a = (alpha * 255.0).round() as u8;
                 pixels[out_idx] = (tone[2] * alpha * 255.0).round() as u8;
@@ -714,18 +682,36 @@ impl Painter {
             );
         }
 
-        // Seamless single continuous PathGeometry stroked with a C1 radial gradient taper
+        // Crisp rectangular border hairline following the exact straight edges & 90-degree corners
         let scale = (short / 865.0).clamp(0.75, 2.0);
+        let inset = (1.1 * scale).max(1.0);
         let Ok(factory) = (unsafe { self.target.GetFactory() }) else {
             return;
         };
-        let p_mid = sample_pt(center, inset);
-        let p_left = sample_pt(center - half_span, inset);
-        let p_right = sample_pt(center + half_span, inset);
-        let d_left = (p_left.0 - p_mid.0).hypot(p_left.1 - p_mid.1);
-        let d_right = (p_right.0 - p_mid.0).hypot(p_right.1 - p_mid.1);
-        let grad_r = d_left.min(d_right).max(16.0);
-        const PTS: usize = 56;
+        let u0 = center - half_span;
+        let u1 = center + half_span;
+        let p_mid = sample_rect(center, inset);
+        let p_left = sample_rect(u0, inset);
+        let p_right = sample_rect(u1, inset);
+        let grad_r = (p_left.0 - p_mid.0)
+            .hypot(p_left.1 - p_mid.1)
+            .min((p_right.0 - p_mid.0).hypot(p_right.1 - p_mid.1))
+            .max(16.0);
+
+        let mut milestones = Vec::with_capacity(12);
+        milestones.push(u0);
+        for wrap in -1..=1 {
+            let base = wrap as f32;
+            for corner in [0.0_f32, f_top, f_right, f_bot] {
+                let uc = base + corner;
+                if uc > u0 + 1e-4 && uc < u1 - 1e-4 {
+                    milestones.push(uc);
+                }
+            }
+        }
+        milestones.push(u1);
+        milestones.sort_by(|a, b| a.total_cmp(b));
+
         let Ok(path) = (unsafe { factory.CreatePathGeometry() }) else {
             return;
         };
@@ -734,9 +720,8 @@ impl Painter {
         };
         unsafe {
             sink.BeginFigure(point(p_left.0, p_left.1), D2D1_FIGURE_BEGIN_HOLLOW);
-            for k in 1..=PTS {
-                let u = center + ((k as f32 / PTS as f32) - 0.5) * 2.0 * half_span;
-                let pt = sample_pt(u, inset);
+            for &um in &milestones[1..] {
+                let pt = sample_rect(um, inset);
                 sink.AddLine(point(pt.0, pt.1));
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
@@ -773,11 +758,11 @@ impl Painter {
             else {
                 return;
             };
-            grad.SetOpacity((gain * 0.36).clamp(0.0, 1.0));
+            grad.SetOpacity((gain * 0.34).clamp(0.0, 1.0));
             self.target.DrawGeometry(
                 &path,
                 &grad,
-                5.4 * scale,
+                5.0 * scale,
                 self.rounded_stroke.as_ref(),
             );
             grad.SetOpacity((gain * 0.94).clamp(0.0, 1.0));

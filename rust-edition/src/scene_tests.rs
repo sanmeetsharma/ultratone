@@ -549,7 +549,46 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             TIMELINE,
         );
         save_bgra("template-6-loud-glow.png", &tl_loud);
+
+        let edge_corner = capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                time: 10.80,
+                motion: 10.80,
+                edge_phase: 0.32,
+                signal: Signal {
+                    bass: 0.90,
+                    ..Signal::sample(10.80)
+                },
+                lyrics: &lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        );
+        save_bgra("template-3-corner-edge.png", &edge_corner);
     }
+
+    let corner_lit = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 10.80,
+            motion: 10.80,
+            edge_phase: 0.32,
+            signal: Signal {
+                bass: 0.90,
+                ..Signal::default()
+            },
+            lyrics: &lyrics,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let tr_px = &corner_lit[(2 * W + (W - 3)) * 4..(2 * W + (W - 3)) * 4 + 4];
+    let corner_luma = u16::from(tr_px[0]) + u16::from(tr_px[1]) + u16::from(tr_px[2]);
+    assert!(
+        corner_luma > 300,
+        "Constellation edge glow curved inside the top-right corner instead of following the edge (rgb={tr_px:?})"
+    );
 
     let gap_hold_lyrics = crate::timing::lrc_with_duration(
         "[00:01.00]<00:01.00>Hold <00:01.60>light<00:02.00>\n[00:06.00]<00:06.00>Next<00:07.00>",

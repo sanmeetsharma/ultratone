@@ -71,39 +71,15 @@ impl Frame<'_> {
 }
 
 fn bands(p: &mut Painter, f: &Frame, color: Color, strength: f32) {
-    let (w, h) = (f.width, f.height);
-    let bass_color = blend(color, [0.92, 0.68, 0.81], 0.44);
-    let treble_color = blend(color, [0.45, 0.61, 0.96], 0.50);
-    // Each half fades into the middle. Its width and opacity depend only on its own band.
-    for (top, level, tint) in [
-        (true, f.signal.bass, bass_color),
-        (false, f.signal.treble, treble_color),
-    ] {
-        let y = if top { 0.0 } else { h };
-        for i in 0..5 {
-            let x = w * (i as f32 / 4.0);
-            let width = w * 0.24;
-            let height = h * (0.10 + level * 0.22);
-            p.glow(x, y, width, height, tint, strength * (0.13 + level * 0.75));
-        }
-        let side_y = if top { h * 0.18 } else { h * 0.82 };
-        p.glow(
-            0.0,
-            side_y,
-            w * 0.092,
-            h * 0.29,
-            tint,
-            strength * (0.12 + level * 0.65),
-        );
-        p.glow(
-            w,
-            side_y,
-            w * 0.092,
-            h * 0.29,
-            tint,
-            strength * (0.12 + level * 0.65),
-        );
-    }
+    let energy = (0.55 * f.signal.bass + 0.25 * f.signal.activity + 0.20 * f.signal.treble)
+        .clamp(0.0, 1.0);
+    let rim = blend(color, WHITE, 0.45);
+    p.perimeter(
+        f.width,
+        f.height,
+        rim,
+        (strength * (0.45 + 2.8 * energy)).clamp(0.0, 0.85),
+    );
 }
 
 fn splash_glows(p: &mut Painter, splashes: &[ClaritySplash]) {
