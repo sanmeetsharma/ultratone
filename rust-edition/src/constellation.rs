@@ -86,14 +86,6 @@ fn hi_color(color: Color) -> Color {
     }
 }
 
-fn analog(color: Color, warm: bool) -> Color {
-    if warm {
-        blend(color, [1.0, 0.72, 0.56], 0.34)
-    } else {
-        blend(color, [0.58, 0.78, 1.0], 0.36)
-    }
-}
-
 fn build_skies<'a>(f: &'a Frame<'a>) -> Vec<Vec<SkyWord<'a>>> {
     let lines = f.lyrics.timeline_lines();
     let mut skies: Vec<Vec<SkyWord<'a>>> = Vec::new();
@@ -279,38 +271,10 @@ fn word_anchor(
 }
 
 fn draw_border(p: &mut Painter, f: &Frame, hi: Color, pulse: f32) {
-    let (w, h) = (f.width, f.height);
-    let k = (h / 1080.0).clamp(0.75, 2.0);
-    let t = f.motion;
-    let rim = blend(hi, WHITE, 0.42 + 0.25 * pulse);
-    p.perimeter(w, h, rim, 0.18 + 0.22 * pulse);
-    p.outline(
-        crate::paint::rect(2.5 * k, 2.5 * k, w - 5.0 * k, h - 5.0 * k),
-        w.min(h) * 0.028,
-        rim,
-        0.58 + 0.26 * pulse,
-    );
-
-    // Three slowly drifting analog light patches along the frame perimeter
-    let warm = analog(hi, true);
-    let cool = analog(hi, false);
-    for (speed, phase, amp, lobe_col) in [
-        (0.28_f32, 0.0_f32, 0.20_f32, rim),
-        (-0.19, 0.37, 0.16, warm),
-        (0.13, 0.68, 0.14, cool),
-    ] {
-        let u = (phase + t * speed * 0.15).rem_euclid(1.0);
-        let (lx, ly) = if u < 0.25 {
-            (w * (u / 0.25), 0.0)
-        } else if u < 0.50 {
-            (w, h * ((u - 0.25) / 0.25))
-        } else if u < 0.75 {
-            (w * (1.0 - (u - 0.50) / 0.25), h)
-        } else {
-            (0.0, h * (1.0 - (u - 0.75) / 0.25))
-        };
-        p.glow(lx, ly, w * 0.26, h * 0.22, lobe_col, amp * (1.0 + 0.5 * pulse));
-    }
+    let bass = (f.signal.bass + pulse * 0.25).clamp(0.0, 1.0);
+    let span = 0.19 + 0.06 * bass;
+    let rim = blend(hi, WHITE, 0.22 + 0.20 * bass);
+    p.edge_arc(f.width, f.height, f.edge_phase, span, bass, rim);
 }
 
 fn draw_sky(
@@ -520,16 +484,15 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
             splashes.push(ClaritySplash {
                 x: sx,
                 y: sy,
-                radius: (118.0 + 52.0 * nd.emph) * k,
-                age,
-                clarity,
+                radius: (152.0 + 58.0 * nd.emph) * k,
+                clarity: clarity * 0.85,
                 ripple: (1.0 - age / 0.85).clamp(0.0, 1.0),
                 tint: hi,
             });
         }
     }
 
-    liquid_glass_backdrop(p, f, color, &splashes);
+    liquid_glass_backdrop(p, f, color, &splashes, true);
     draw_border(p, f, hi, pulse);
     if !ghost_nodes.is_empty() {
         draw_sky(p, f, &ghost_nodes, hi, ghost_out, true);

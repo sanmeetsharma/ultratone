@@ -79,6 +79,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         time: 0.0,
         motion: 0.0,
         disc_angle: 0.0,
+        edge_phase: 0.0,
         signal: Signal::default(),
         track: Some(&track),
         lyrics: &empty,
@@ -408,14 +409,83 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             &Frame {
                 time: 10.75,
                 motion: 10.75,
-                signal: Signal::sample(10.75),
+                edge_phase: 0.16,
+                signal: Signal {
+                    bass: 0.86,
+                    ..Signal::sample(10.75)
+                },
                 lyrics: &lyrics,
                 ..base
             },
             CONSTELLATION,
         );
         save_bgra("template-3-constellation.png", &constellation_frame);
+
+        let constellation_shifted = capture(
+            &Frame {
+                time: 10.75,
+                motion: 10.75,
+                edge_phase: 0.66,
+                signal: Signal {
+                    bass: 0.90,
+                    ..Signal::sample(10.75)
+                },
+                lyrics: &lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        );
+        save_bgra("template-3-bass-edge.png", &constellation_shifted);
     }
+
+    let edge_top = capture(
+        &Frame {
+            time: 10.75,
+            motion: 10.75,
+            edge_phase: 0.16,
+            signal: Signal {
+                bass: 0.88,
+                ..Signal::default()
+            },
+            lyrics: &lyrics,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let edge_bottom = capture(
+        &Frame {
+            time: 10.75,
+            motion: 10.75,
+            edge_phase: 0.66,
+            signal: Signal {
+                bass: 0.88,
+                ..Signal::default()
+            },
+            lyrics: &lyrics,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let top_row_diff: u64 = (0..24)
+        .map(|y| {
+            let row = y * W * 4;
+            (row + W * 3 / 8 * 4..row + W * 5 / 8 * 4)
+                .map(|idx| u64::from(edge_top[idx].abs_diff(edge_bottom[idx])))
+                .sum::<u64>()
+        })
+        .sum();
+    let bot_row_diff: u64 = (H - 24..H)
+        .map(|y| {
+            let row = y * W * 4;
+            (row + W * 3 / 8 * 4..row + W * 5 / 8 * 4)
+                .map(|idx| u64::from(edge_top[idx].abs_diff(edge_bottom[idx])))
+                .sum::<u64>()
+        })
+        .sum();
+    assert!(
+        top_row_diff > 5_000 && bot_row_diff > 5_000,
+        "Quarter-edge glow did not move smoothly across opposite perimeter edges (top={top_row_diff}, bot={bot_row_diff})"
+    );
 
     let constellation_a = capture(
         &Frame {

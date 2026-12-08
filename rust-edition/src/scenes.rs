@@ -36,7 +36,6 @@ pub struct ClaritySplash {
     pub x: f32,
     pub y: f32,
     pub radius: f32,
-    pub age: f32,
     pub clarity: f32,
     pub ripple: f32,
     pub tint: Color,
@@ -48,6 +47,7 @@ pub struct Frame<'a> {
     pub time: f64,
     pub motion: f32,
     pub disc_angle: f32,
+    pub edge_phase: f32,
     pub signal: Signal,
     pub track: Option<&'a Track>,
     pub lyrics: &'a Lyrics,
@@ -111,21 +111,22 @@ pub fn liquid_glass_backdrop(
     f: &Frame,
     color: Color,
     splashes: &[ClaritySplash],
+    deep_dark: bool,
 ) {
-    let (w, h, s) = (f.width, f.height, f.scale());
+    let (w, h) = (f.width, f.height);
     let full = rect(0.0, 0.0, w, h);
     let t = f.motion;
     let pan_x = (t * 0.19).sin() * 0.72 + (t * 0.07).cos() * 0.28;
     let pan_y = (t * 0.14).cos() * 0.72 + (t * 0.05).sin() * 0.28;
     let zoom = 1.12 + 0.03 * (t * 0.22).sin() + f.signal.bass * 0.035;
 
-    // 1. Dynamic frosted cover base (Spotify Canvas video if live, else dynamic album cover).
+    // 1. Dynamic frosted glass blur base (Spotify Canvas video if live, else dynamic album cover).
     if let Some(frame) = f.wallpaper_frame {
         let _ = p.video_blur(frame, full, 0.96, pan_x, pan_y, zoom);
-        let _ = p.video_blur(frame, full, 0.28, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.16);
+        let _ = p.video_blur(frame, full, 0.36, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.16);
     } else if p.has_art() {
         p.image_transformed(Art::Blur, full, 0.96, pan_x, pan_y, zoom);
-        p.image_transformed(Art::Blur, full, 0.30, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.18);
+        p.image_transformed(Art::Blur, full, 0.36, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.18);
     } else {
         let mist = blend(color, [0.46, 0.68, 1.0], 0.45);
         p.glow(
@@ -146,15 +147,87 @@ pub fn liquid_glass_backdrop(
         );
     }
 
-    // 2. Frosted liquid glass depth tint & specular drift highlights.
-    p.fill(full, [0.018, 0.014, 0.032], 0.44);
+    // 2. Moody liquid glass depth veil (darker obsidian base in Constellation, vivid glass in Timeline).
+    let scrim_alpha = if deep_dark { 0.68 } else { 0.36 };
+    p.fill(full, [0.015, 0.012, 0.028], scrim_alpha);
+
+    // 3. Soft drifting organic liquid clouds & word-popup glows (feathered, never circular rings).
+    let has_media = f.wallpaper_frame.is_some() || p.has_art();
+    if has_media && deep_dark {
+        // Amorphous drifting mist patches revealing the album art softly through the dark glass.
+        let bass_lift = 0.24 + 0.26 * f.signal.bass;
+        for &(cx, cy, rx, ry, gain) in &[
+            (
+                w * (0.64 + (t * 0.21).sin() * 0.14),
+                h * (0.56 + (t * 0.17).cos() * 0.12),
+                w * 0.32,
+                h * 0.38,
+                bass_lift,
+            ),
+            (
+                w * (0.34 - (t * 0.15).cos() * 0.12),
+                h * (0.44 + (t * 0.23).sin() * 0.12),
+                w * 0.26,
+                h * 0.32,
+                bass_lift * 0.78,
+            ),
+        ] {
+            p.radial_mask(cx, cy, rx, ry, gain.clamp(0.0, 0.62), |p| {
+                let glass_zoom = zoom + 0.04;
+                if let Some(frame) = f.wallpaper_frame {
+                    let _ = p.video_still(frame, full, 0.62, pan_x, pan_y, glass_zoom);
+                } else {
+                    p.image_transformed(Art::Still, full, 0.62, pan_x, pan_y, glass_zoom);
+                }
+            });
+        }
+    }
+
+    for splash in splashes.iter().take(4) {
+        let rx = splash.radius * 1.48;
+        let ry = splash.radius * 1.06;
+        let organic_reveal = (splash.clarity * if deep_dark { 0.56 } else { 0.48 }).clamp(0.0, 0.64);
+        if has_media && organic_reveal > 0.02 {
+            let lens_zoom = zoom + 0.05;
+            p.radial_mask(splash.x, splash.y, rx, ry, organic_reveal, |p| {
+                if let Some(frame) = f.wallpaper_frame {
+                    let _ = p.video_still(frame, full, 0.74, pan_x, pan_y, lens_zoom);
+                } else {
+                    p.image_transformed(Art::Still, full, 0.74, pan_x, pan_y, lens_zoom);
+                }
+            });
+        }
+        let glow_col = blend(splash.tint, WHITE, 0.52);
+        let boost = 1.0 + 0.75 * splash.ripple;
+        if splash.clarity > 0.03 {
+            p.glow(
+                splash.x,
+                splash.y,
+                rx * 0.88,
+                ry * 0.78,
+                glow_col,
+                (0.16 * splash.clarity * boost).clamp(0.0, 0.42),
+            );
+            if splash.ripple > 0.02 {
+                p.glow(
+                    splash.x,
+                    splash.y,
+                    rx * 0.52,
+                    ry * 0.45,
+                    WHITE,
+                    (0.18 * splash.ripple).clamp(0.0, 0.36),
+                );
+            }
+        }
+    }
+
     p.glow(
         w * (0.28 + pan_x * 0.14),
         h * (0.18 + pan_y * 0.08),
         w * 0.45,
         h * 0.44,
         WHITE,
-        0.095,
+        if deep_dark { 0.05 } else { 0.095 },
     );
     p.glow(
         w * (0.68 - pan_x * 0.15),
@@ -162,70 +235,23 @@ pub fn liquid_glass_backdrop(
         w * 0.52,
         h * 0.42,
         color,
-        0.16 + f.signal.bass * 0.07,
+        if deep_dark {
+            0.10 + f.signal.bass * 0.08
+        } else {
+            0.16 + f.signal.bass * 0.07
+        },
     );
-
-    // 3. Clarity droplets + fluid splash ripples wherever popped words appear.
-    let has_media = f.wallpaper_frame.is_some() || p.has_art();
-    for splash in splashes.iter().take(5) {
-        let rx = splash.radius * 1.12;
-        let ry = splash.radius * 0.92;
-        if has_media && splash.clarity > 0.02 {
-            let lens_zoom = zoom + 0.075;
-            p.radial_mask(splash.x, splash.y, rx, ry, splash.clarity, |p| {
-                if let Some(frame) = f.wallpaper_frame {
-                    let _ = p.video_still(frame, full, 0.98, pan_x, pan_y, lens_zoom);
-                } else {
-                    p.image_transformed(Art::Still, full, 0.98, pan_x, pan_y, lens_zoom);
-                }
-                p.fill(full, [0.015, 0.012, 0.028], 0.16);
-            });
-        }
-        let tint_rim = blend(splash.tint, WHITE, 0.64);
-        if splash.clarity > 0.05 {
-            p.glow(
-                splash.x,
-                splash.y,
-                rx * 0.85,
-                ry * 0.82,
-                tint_rim,
-                0.13 * splash.clarity,
-            );
-            p.glow(
-                splash.x - rx * 0.22,
-                splash.y - ry * 0.24,
-                rx * 0.52,
-                ry * 0.42,
-                WHITE,
-                0.09 * splash.clarity,
-            );
-        }
-        if splash.ripple > 0.02 {
-            let life = (splash.age / 0.82).clamp(0.0, 1.0);
-            let expand = 1.0 - (1.0 - life).powi(3);
-            let ring_r = rx * (0.28 + 0.90 * expand);
-            let wave = splash.ripple * splash.ripple;
-            p.ring(
-                splash.x,
-                splash.y,
-                ring_r,
-                (3.0 * s * splash.ripple).max(0.9),
-                tint_rim,
-                0.34 * wave,
-            );
-            p.ring(
-                splash.x,
-                splash.y,
-                ring_r * 0.62,
-                (1.4 * s).max(0.7),
-                WHITE,
-                0.22 * wave,
-            );
-        }
+    p.glow(
+        w * 0.50,
+        h * 0.50,
+        w * 0.48,
+        h * 0.48,
+        INK,
+        if deep_dark { 0.18 } else { 0.24 },
+    );
+    if !deep_dark {
+        bands(p, f, color, 0.14);
     }
-
-    p.glow(w * 0.50, h * 0.50, w * 0.48, h * 0.48, INK, 0.24);
-    bands(p, f, color, 0.14);
 }
 
 fn fit(p: &mut Painter, text: &str, font: Font, size: f32, max: f32) -> f32 {
@@ -337,7 +363,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         .iter()
         .position(|n| n.line_idx == tl.active_line && n.word_idx == tl.active_word)
     else {
-        liquid_glass_backdrop(p, f, color, &[]);
+        liquid_glass_backdrop(p, f, color, &[], false);
         return;
     };
 
@@ -389,26 +415,24 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         x: sx(cur.x),
         y: cur.y + 18.0 * s,
         radius: (132.0 * s).max(cur.width * 0.78 + 56.0 * s),
-        age: cur_age,
         clarity: 0.90,
-        ripple: (1.0 - cur_age / 0.78).clamp(0.0, 1.0),
+        ripple: (1.0 - cur_age / 0.65).clamp(0.0, 1.0),
         tint: cur.color,
     });
     if let Some(prev) = act_idx.checked_sub(1).and_then(|i| nodes.get(i)) {
         let prev_age = (f.time - prev.start).max(0.0) as f32;
-        if prev_age < 1.10 {
+        if prev_age < 0.95 {
             splashes.push(ClaritySplash {
                 x: sx(prev.x),
                 y: prev.y + 18.0 * s,
                 radius: (108.0 * s).max(prev.width * 0.65 + 42.0 * s),
-                age: prev_age,
-                clarity: 0.74 * (1.0 - prev_age / 1.10).clamp(0.0, 1.0),
+                clarity: 0.72 * (1.0 - prev_age / 0.95).clamp(0.0, 1.0),
                 ripple: 0.0,
                 tint: prev.color,
             });
         }
     }
-    liquid_glass_backdrop(p, f, color, &splashes);
+    liquid_glass_backdrop(p, f, color, &splashes, false);
 
     // 1. Track segments (unlit gradient ahead of playhead, luminous white behind)
     for idx in 0..nodes.len().saturating_sub(1) {
@@ -490,11 +514,27 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         }
     }
 
-    // 3. Glowing playhead ring on active track position
+    // 3. Glowing playhead ring on active track position (Template 6 soft bloom)
     let cursor_fade = edge_alpha(cursor_sx);
+    let onset = (1.0 - (cur_age / 0.45).clamp(0.0, 1.0)).powi(2);
     if cursor_fade > 0.01 {
-        let pulse = 1.0 - tl.progress * 0.25;
-        p.glow(cursor_sx, cursor_sy, 26.0 * s, 26.0 * s, WHITE, 0.48 * pulse * cursor_fade);
+        let pulse = 1.0 - tl.progress * 0.22;
+        p.glow(
+            cursor_sx,
+            cursor_sy,
+            82.0 * s,
+            46.0 * s,
+            blend(cur.color, WHITE, 0.50),
+            (0.22 + 0.16 * onset) * cursor_fade,
+        );
+        p.glow(
+            cursor_sx,
+            cursor_sy,
+            38.0 * s,
+            38.0 * s,
+            WHITE,
+            (0.56 + 0.20 * onset) * pulse * cursor_fade,
+        );
         p.circle(cursor_sx, cursor_sy, 7.2 * s, INK, 0.96 * cursor_fade);
         p.ring(cursor_sx, cursor_sy, 7.2 * s, 2.7 * s, WHITE, cursor_fade);
     }
@@ -524,7 +564,22 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         let label_y = node.y + 30.0 * s;
         let size = fit(p, node.text, font, target_size, w * 0.24);
         if active {
-            p.glow(x, label_y, node.width * 0.65 + 16.0 * s, 22.0 * s, WHITE, 0.14 * fade);
+            p.glow(
+                x,
+                label_y,
+                node.width * 0.90 + 36.0 * s,
+                34.0 * s,
+                blend(node.color, WHITE, 0.55),
+                (0.22 + 0.18 * onset) * fade,
+            );
+            p.glow(
+                x,
+                label_y,
+                node.width * 0.65 + 22.0 * s,
+                22.0 * s,
+                WHITE,
+                (0.28 + 0.18 * onset) * fade,
+            );
         }
         p.center(
             node.text,
@@ -569,11 +624,11 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                     x: f.width * 0.5,
                     y: f.height * 0.5,
                     radius: 170.0 * s,
-                    age: 0.15,
                     clarity: 0.85,
                     ripple: 0.0,
                     tint: color,
                 }],
+                false,
             );
             let size = fit(p, text, Font::Bold, 43. * f.scale(), f.width * 0.80);
             p.center(
@@ -586,7 +641,7 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                 1.,
             );
         } else {
-            liquid_glass_backdrop(p, f, color, &[]);
+            liquid_glass_backdrop(p, f, color, &[], false);
         }
     } else if index == CONSTELLATION {
         crate::constellation::draw(p, f, color);

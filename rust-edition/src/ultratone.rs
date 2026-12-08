@@ -212,6 +212,7 @@ struct App {
     start: Instant,
     last_frame: Instant,
     disc_angle: f32,
+    edge_phase: f32,
     frame_report: Option<std::io::BufWriter<fs::File>>,
     report_previous: Option<(usize, bool, Instant)>,
     sample_clock: Position,
@@ -317,6 +318,7 @@ impl App {
             start: now,
             last_frame: now,
             disc_angle: 0.,
+            edge_phase: 0.,
             frame_report: std::env::var_os("ULTRATONE_FRAME_REPORT")
                 .and_then(|path| fs::File::create(path).ok())
                 .map(std::io::BufWriter::new),
@@ -679,11 +681,13 @@ impl App {
         let width = w as f32;
         let height = h as f32;
         let s = (width / 1400.0).min(height / 865.0);
+        let frame_dt = now.duration_since(self.last_frame).as_secs_f32().min(0.10);
         if self.track.as_ref().is_some_and(|t| t.position.playing) {
-            self.disc_angle = (self.disc_angle
-                + 0.34 * now.duration_since(self.last_frame).as_secs_f32().min(0.10))
-            .rem_euclid(std::f32::consts::TAU);
+            self.disc_angle = (self.disc_angle + 0.34 * frame_dt)
+                .rem_euclid(std::f32::consts::TAU);
         }
+        let edge_speed = 0.042 + 0.22 * self.audio.bass.powi(2) + 0.05 * self.audio.activity;
+        self.edge_phase = (self.edge_phase + frame_dt * edge_speed).rem_euclid(1.0);
         self.last_frame = now;
         let time = self.track.as_ref().map_or(0.0, |track| {
             let pos = track.position.at(now).max(0.0);
@@ -788,6 +792,7 @@ impl App {
             time,
             motion,
             disc_angle: self.disc_angle,
+            edge_phase: self.edge_phase,
             signal: self.audio,
             track: self.track.as_ref(),
             lyrics: &self.lyrics,

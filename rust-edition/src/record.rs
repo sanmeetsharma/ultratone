@@ -29,13 +29,12 @@ pub fn backdrop(p: &mut Painter, f: &Frame, color: Color) {
                     x: w * 0.199,
                     y: h * 0.30,
                     radius: 175.0 * s,
-                    age,
                     clarity: 0.84 * rec.fade,
                     ripple: (1.0 - age / 0.78).clamp(0.0, 1.0) * rec.fade,
                     tint: color,
                 }]
             });
-        crate::scenes::liquid_glass_backdrop(p, f, color, &splashes);
+        crate::scenes::liquid_glass_backdrop(p, f, color, &splashes, false);
     } else if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame, f.custom_image)
         .is_ok()
     {

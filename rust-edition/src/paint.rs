@@ -119,6 +119,7 @@ pub struct Painter {
     brush: ID2D1SolidColorBrush,
     rounded_stroke: Option<ID2D1StrokeStyle>,
     perimeter: Option<([u8; 3], u32, ID2D1Bitmap)>,
+    arc_bloom: Option<(u32, u32, ID2D1Bitmap, Vec<u8>)>,
     wallpaper: Option<SandWallpaper>,
     currents_poster: Option<ID2D1Bitmap>,
     video_wallpaper: Option<(u32, u32, ID2D1Bitmap)>,
@@ -216,6 +217,7 @@ impl Painter {
                         .ok()
                 }),
                 perimeter: None,
+                arc_bloom: None,
                 wallpaper: None,
                 currents_poster: None,
                 video_wallpaper: None,
@@ -293,12 +295,12 @@ impl Painter {
             return;
         }
         unsafe {
-            let stops = [(0.0, 1.0), (0.36, 0.88), (0.74, 0.32), (1.0, 0.0)].map(|(pos, a)| {
-                D2D1_GRADIENT_STOP {
+            let stops = [(0.0, 1.0), (0.24, 0.68), (0.55, 0.25), (0.82, 0.05), (1.0, 0.0)].map(
+                |(pos, a)| D2D1_GRADIENT_STOP {
                     position: pos,
                     color: rgba(WHITE, a),
-                }
-            });
+                },
+            );
             let Ok(collection) = self.target.CreateGradientStopCollection(
                 &stops,
                 D2D1_GAMMA_1_0,
@@ -536,6 +538,255 @@ impl Painter {
                     None,
                 );
             }
+        }
+    }
+
+    pub fn edge_arc(
+        &mut self,
+        width: f32,
+        height: f32,
+        center: f32,
+        span: f32,
+        bass: f32,
+        color: Color,
+    ) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let short = width.min(height).max(1.0);
+        let bw = ((width / short * 120.0).round() as u32).clamp(32, 260);
+        let bh = ((height / short * 120.0).round() as u32).clamp(32, 260);
+        let center = center.rem_euclid(1.0);
+        let span = span.clamp(0.12, 0.30);
+        let bass = bass.clamp(0.0, 1.0);
+
+        let inset = (short * 0.0022).max(2.0);
+        let r_corner = (short * 0.028).max(inset + 4.0);
+        let tw = (width - 2.0 * r_corner).max(1.0);
+        let th = (height - 2.0 * r_corner).max(1.0);
+        let ca = FRAC_PI_2 * r_corner;
+        let perim = (2.0 * (tw + th) + 4.0 * ca).max(1.0);
+
+        let sample_pt = |u: f32, margin: f32| -> (f32, f32) {
+            let rad = (r_corner - margin).max(1.0);
+            let mut s = u.rem_euclid(1.0) * perim;
+            if s < tw {
+                return (r_corner + s, margin);
+            }
+            s -= tw;
+            if s < ca {
+                let a = -FRAC_PI_2 + (s / ca) * FRAC_PI_2;
+                let (sa, ca_v) = a.sin_cos();
+                return (width - r_corner + ca_v * rad, r_corner + sa * rad);
+            }
+            s -= ca;
+            if s < th {
+                return (width - margin, r_corner + s);
+            }
+            s -= th;
+            if s < ca {
+                let a = (s / ca) * FRAC_PI_2;
+                let (sa, ca_v) = a.sin_cos();
+                return (width - r_corner + ca_v * rad, height - r_corner + sa * rad);
+            }
+            s -= ca;
+            if s < tw {
+                return (width - r_corner - s, height - margin);
+            }
+            s -= tw;
+            if s < ca {
+                let a = FRAC_PI_2 + (s / ca) * FRAC_PI_2;
+                let (sa, ca_v) = a.sin_cos();
+                return (r_corner + ca_v * rad, height - r_corner + sa * rad);
+            }
+            s -= ca;
+            if s < th {
+                return (margin, height - r_corner - s);
+            }
+            s -= th;
+            let a = PI + (s / ca) * FRAC_PI_2;
+            let (sa, ca_v) = a.sin_cos();
+            (r_corner + ca_v * rad, r_corner + sa * rad)
+        };
+
+        if self
+            .arc_bloom
+            .as_ref()
+            .is_none_or(|(cw, ch, _, _)| (*cw, *ch) != (bw, bh))
+        {
+            let len = bw as usize * bh as usize * 4;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let pixels = vec![0_u8; len];
+            if let Ok(bmp) = unsafe {
+                self.target.CreateBitmap(
+                    D2D_SIZE_U { width: bw, height: bh },
+                    Some(pixels.as_ptr().cast()),
+                    bw * 4,
+                    &props,
+                )
+            } {
+                self.arc_bloom = Some((bw, bh, bmp, pixels));
+            } else {
+                return;
+            }
+        }
+
+        // Smooth volumetric arc bloom integrated from Gaussian emitters along [center - half .. center + half].
+        // Using isotropic 2D Gaussians prevents rectangular L-inf corner bevel seams.
+        const EMITTERS: usize = 28;
+        let half_span = span * 0.50;
+        let arc_px = span * perim;
+        let ds = arc_px / (EMITTERS - 1) as f32;
+        let sigma_wide = (0.052 + 0.046 * bass) * short;
+        let sigma_rim = (0.014 + 0.008 * bass) * short;
+        let inv_2s2_wide = 1.0 / (2.0 * sigma_wide * sigma_wide);
+        let inv_2s2_rim = 1.0 / (2.0 * sigma_rim * sigma_rim);
+        let norm_wide = ds / ((2.0 * PI).sqrt() * sigma_wide);
+        let norm_rim = ds / ((2.0 * PI).sqrt() * sigma_rim);
+        let reach_px = sigma_wide * 3.1;
+
+        let mut emitters = [(0.0_f32, 0.0_f32, 0.0_f32); EMITTERS];
+        for (i, slot) in emitters.iter_mut().enumerate() {
+            let t = i as f32 / (EMITTERS - 1) as f32;
+            let u = center + (t - 0.5) * 2.0 * half_span;
+            let (ex, ey) = sample_pt(u, 0.0);
+            let env = (t * PI).sin().max(0.0).powf(1.55);
+            *slot = (ex, ey, env);
+        }
+
+        let Some((_, _, bitmap, pixels)) = &mut self.arc_bloom else {
+            return;
+        };
+        let gain = 0.66 + 0.34 * bass;
+        for py in 0..bh {
+            let y = (py as f32 + 0.5) * height / bh as f32;
+            for px in 0..bw {
+                let x = (px as f32 + 0.5) * width / bw as f32;
+                let out_idx = ((py * bw + px) as usize) * 4;
+                if x.min(width - x).min(y).min(height - y) > reach_px {
+                    pixels[out_idx..out_idx + 4].fill(0);
+                    continue;
+                }
+                let mut wide_sum = 0.0_f32;
+                let mut rim_sum = 0.0_f32;
+                for &(ex, ey, env) in &emitters {
+                    if env <= 0.002 {
+                        continue;
+                    }
+                    let d2 = (x - ex) * (x - ex) + (y - ey) * (y - ey);
+                    if d2 > reach_px * reach_px {
+                        continue;
+                    }
+                    wide_sum += env * (-d2 * inv_2s2_wide).exp();
+                    rim_sum += env * (-d2 * inv_2s2_rim).exp();
+                }
+                let wide_val = 1.0 - (-1.45 * wide_sum * norm_wide).exp();
+                let rim_val = 1.0 - (-1.35 * rim_sum * norm_rim).exp();
+                let energy = (0.58 * wide_val + 0.54 * rim_val).clamp(0.0, 1.0);
+                let alpha = (energy * gain).clamp(0.0, 1.0);
+                if alpha < 0.003 {
+                    pixels[out_idx..out_idx + 4].fill(0);
+                    continue;
+                }
+                let hot = (0.52 * rim_val).clamp(0.0, 0.72);
+                let tone = blend(color, WHITE, hot);
+                let a = (alpha * 255.0).round() as u8;
+                pixels[out_idx] = (tone[2] * alpha * 255.0).round() as u8;
+                pixels[out_idx + 1] = (tone[1] * alpha * 255.0).round() as u8;
+                pixels[out_idx + 2] = (tone[0] * alpha * 255.0).round() as u8;
+                pixels[out_idx + 3] = a;
+            }
+        }
+
+        unsafe {
+            let _ = bitmap.CopyFromMemory(None, pixels.as_ptr().cast(), bw * 4);
+            self.target.DrawBitmap(
+                &*bitmap,
+                Some(&rect(0.0, 0.0, width, height)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+
+        // Seamless single continuous PathGeometry stroked with a C1 radial gradient taper
+        let scale = (short / 865.0).clamp(0.75, 2.0);
+        let Ok(factory) = (unsafe { self.target.GetFactory() }) else {
+            return;
+        };
+        let p_mid = sample_pt(center, inset);
+        let p_left = sample_pt(center - half_span, inset);
+        let p_right = sample_pt(center + half_span, inset);
+        let d_left = (p_left.0 - p_mid.0).hypot(p_left.1 - p_mid.1);
+        let d_right = (p_right.0 - p_mid.0).hypot(p_right.1 - p_mid.1);
+        let grad_r = d_left.min(d_right).max(16.0);
+        const PTS: usize = 56;
+        let Ok(path) = (unsafe { factory.CreatePathGeometry() }) else {
+            return;
+        };
+        let Ok(sink) = (unsafe { path.Open() }) else {
+            return;
+        };
+        unsafe {
+            sink.BeginFigure(point(p_left.0, p_left.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for k in 1..=PTS {
+                let u = center + ((k as f32 / PTS as f32) - 0.5) * 2.0 * half_span;
+                let pt = sample_pt(u, inset);
+                sink.AddLine(point(pt.0, pt.1));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_err() {
+                return;
+            }
+            let stops = [
+                (0.0, blend(color, WHITE, 0.72), 1.0),
+                (0.28, blend(color, WHITE, 0.50), 0.76),
+                (0.58, blend(color, WHITE, 0.24), 0.34),
+                (0.84, color, 0.08),
+                (1.0, color, 0.0),
+            ]
+            .map(|(position, tone, a)| D2D1_GRADIENT_STOP {
+                position,
+                color: rgba(tone, a),
+            });
+            let Ok(collection) = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: point(p_mid.0, p_mid.1),
+                gradientOriginOffset: point(0.0, 0.0),
+                radiusX: grad_r,
+                radiusY: grad_r,
+            };
+            let Ok(grad) = self
+                .target
+                .CreateRadialGradientBrush(&props, None, &collection)
+            else {
+                return;
+            };
+            grad.SetOpacity((gain * 0.36).clamp(0.0, 1.0));
+            self.target.DrawGeometry(
+                &path,
+                &grad,
+                5.4 * scale,
+                self.rounded_stroke.as_ref(),
+            );
+            grad.SetOpacity((gain * 0.94).clamp(0.0, 1.0));
+            self.target.DrawGeometry(
+                &path,
+                &grad,
+                1.95 * scale,
+                self.rounded_stroke.as_ref(),
+            );
         }
     }
 
