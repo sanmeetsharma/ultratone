@@ -4,12 +4,14 @@ use std::{
     ffi::OsStr,
     fs,
     io::Read,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver},
     thread,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
@@ -18,6 +20,7 @@ use windows::Win32::{
 const API: &str = "https://api.github.com/repos/sanmeetsharma/ultratone/releases/latest";
 const DOWNLOAD: &str = "https://github.com/sanmeetsharma/ultratone/releases/download";
 const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
+#[cfg(windows)]
 const HIDDEN: u32 = 0x08000000;
 
 #[derive(Clone)]
@@ -110,10 +113,12 @@ fn current_version() -> [u64; 4] {
     .expect("numeric build version")
 }
 
+#[cfg(windows)]
 fn is_installer_asset(name: &str) -> bool {
     name.starts_with("Ultratone-Setup-") && name.ends_with(".exe") && !name.contains(['/', '\\'])
 }
 
+#[cfg(windows)]
 fn pick_asset(assets: Vec<Asset>) -> Option<(Asset, bool)> {
     let mut portable = None;
     for asset in assets {
@@ -125,6 +130,19 @@ fn pick_asset(assets: Vec<Asset>) -> Option<(Asset, bool)> {
         }
     }
     portable.map(|asset| (asset, false))
+}
+
+#[cfg(target_os = "macos")]
+fn is_installer_asset(name: &str) -> bool {
+    name == "Ultratone-macOS-arm64.zip"
+}
+
+#[cfg(target_os = "macos")]
+fn pick_asset(assets: Vec<Asset>) -> Option<(Asset, bool)> {
+    assets
+        .into_iter()
+        .find(|asset| is_installer_asset(&asset.name))
+        .map(|asset| (asset, true))
 }
 
 fn latest() -> Result<Option<Release>, &'static str> {
@@ -146,7 +164,7 @@ fn latest() -> Result<Option<Release>, &'static str> {
         return Ok(None);
     }
     let (asset, installer) =
-        pick_asset(published.assets).ok_or("The release has no Windows installer yet.")?;
+        pick_asset(published.assets).ok_or("The release has no installer for this platform yet.")?;
     let digest = asset
         .digest
         .as_deref()
@@ -206,12 +224,12 @@ fn stage(release: Release) -> Result<(), String> {
         return Err("The update didn’t match the GitHub checksum.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = if release.installer {
-        std::env::temp_dir()
-    } else {
+    let root = if cfg!(windows) && !release.installer {
         exe.parent()
             .ok_or("Couldn’t find the Ultratone folder.")?
             .to_path_buf()
+    } else {
+        std::env::temp_dir()
     };
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
@@ -220,6 +238,7 @@ fn stage(release: Release) -> Result<(), String> {
         u64::from_le_bytes(random)
     ));
     fs::create_dir(&ticket).map_err(|_| "Choose a writable folder for Ultratone and try again.")?;
+    #[cfg(windows)]
     let result = (|| {
         let helper = ticket.join("helper.exe");
         fs::copy(&exe, &helper)?;
@@ -243,6 +262,41 @@ fn stage(release: Release) -> Result<(), String> {
         }
         Ok::<(), std::io::Error>(())
     })();
+    #[cfg(target_os = "macos")]
+    let result = (|| {
+        let zip = ticket.join("update.zip");
+        fs::write(&zip, bytes)?;
+        let stage_dir = ticket.join("stage");
+        fs::create_dir_all(&stage_dir)?;
+        let unpack = Command::new("/usr/bin/ditto")
+            .args(["-xk"])
+            .arg(&zip)
+            .arg(&stage_dir)
+            .status()?;
+        if !unpack.success() {
+            return Err(std::io::Error::other("Could not extract update archive."));
+        }
+        let staged_app = stage_dir.join("Ultratone.app");
+        if !staged_app.join("Contents/MacOS/ultratone").is_file() {
+            return Err(std::io::Error::other("Missing Ultratone.app in update archive."));
+        }
+        let current_app = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension() == Some(OsStr::new("app")))
+            .map(Path::to_path_buf)
+            .ok_or_else(|| std::io::Error::other("Install Ultratone.app in Applications to auto-update."))?;
+        let helper = ticket.join("helper");
+        fs::copy(&exe, &helper)?;
+        Command::new(helper)
+            .arg("--apply-macos")
+            .arg(std::process::id().to_string())
+            .arg(&staged_app)
+            .arg(&current_app)
+            .spawn()?;
+        Ok::<(), std::io::Error>(())
+    })();
     if result.is_err() {
         cleanup(&ticket);
     }
@@ -252,15 +306,24 @@ fn stage(release: Release) -> Result<(), String> {
 pub fn apply_args() -> Option<Result<(), String>> {
     let mut args = std::env::args_os().skip(1);
     match args.next()?.to_str()? {
+        #[cfg(windows)]
         "--apply-setup" => {
             let parent = args.next()?.to_str()?.parse().ok()?;
             let setup = PathBuf::from(args.next()?);
             Some(apply_setup(parent, &setup))
         }
+        #[cfg(windows)]
         "--apply-update" => {
             let parent = args.next()?.to_str()?.parse().ok()?;
             let exe = PathBuf::from(args.next()?);
             Some(apply(parent, &exe))
+        }
+        #[cfg(target_os = "macos")]
+        "--apply-macos" => {
+            let parent = args.next()?.to_str()?.parse().ok()?;
+            let staged_app = PathBuf::from(args.next()?);
+            let target_app = PathBuf::from(args.next()?);
+            Some(apply_macos(parent, &staged_app, &target_app))
         }
         "--finish-update" => {
             let helper = args.next()?.to_str()?.parse().ok()?;
@@ -311,6 +374,7 @@ fn valid_ticket(ticket: &Path, exe: &Path) -> bool {
     ticket.parent() == exe.parent() && valid_ticket_dir(ticket)
 }
 
+#[cfg(windows)]
 fn wait_for(pid: u32) -> bool {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
@@ -322,6 +386,47 @@ fn wait_for(pid: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn wait_for(pid: u32) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(25) {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return true;
+        }
+        thread::sleep(std::time::Duration::from_millis(80));
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos(parent: u32, staged_app: &Path, target_app: &Path) -> Result<(), String> {
+    let helper = std::env::current_exe().map_err(|e| e.to_string())?;
+    let ticket = helper
+        .parent()
+        .filter(|dir| valid_ticket_dir(dir) && staged_app.starts_with(dir))
+        .ok_or("Invalid update location.")?;
+    if !wait_for(parent) {
+        return Err("Ultratone is still running. Close it and try again.".into());
+    }
+    let backup = ticket.join("backup.app");
+    fs::rename(target_app, &backup).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(staged_app, target_app) {
+        let _ = fs::rename(&backup, target_app);
+        return Err(err.to_string());
+    }
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(target_app)
+        .status();
+    let _ = Command::new("/usr/bin/open")
+        .args(["-n"])
+        .arg(target_app)
+        .spawn();
+    cleanup(ticket);
+    Ok(())
+}
+
+#[cfg(windows)]
 fn apply_setup(parent: u32, setup: &Path) -> Result<(), String> {
     let helper = std::env::current_exe().map_err(|e| e.to_string())?;
     let ticket = helper
@@ -352,6 +457,7 @@ fn apply_setup(parent: u32, setup: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn apply(parent: u32, exe: &Path) -> Result<(), String> {
     let helper = std::env::current_exe().map_err(|e| e.to_string())?;
     let ticket = helper
@@ -384,8 +490,11 @@ fn apply(parent: u32, exe: &Path) -> Result<(), String> {
 }
 
 fn cleanup(ticket: &Path) {
-    for name in ["new.exe", "helper.exe", "backup.exe", "setup.exe"] {
+    for name in ["new.exe", "helper.exe", "backup.exe", "setup.exe", "update.zip", "helper"] {
         let _ = fs::remove_file(ticket.join(name));
+    }
+    for dir in ["stage", "backup.app"] {
+        let _ = fs::remove_dir_all(ticket.join(dir));
     }
     let _ = fs::remove_dir(ticket);
 }
@@ -402,35 +511,56 @@ mod tests {
     }
 
     #[test]
-    fn pick_asset_prefers_setup_installer_over_loose_exe() {
-        let assets = vec![
-            Asset {
-                name: "../Ultratone-Setup-evil.exe".into(),
-                digest: None,
-                size: 100,
-            },
-            Asset {
+    fn pick_asset_matches_platform_package() {
+        #[cfg(windows)]
+        {
+            let assets = vec![
+                Asset {
+                    name: "../Ultratone-Setup-evil.exe".into(),
+                    digest: None,
+                    size: 100,
+                },
+                Asset {
+                    name: "Ultratone.exe".into(),
+                    digest: None,
+                    size: 200,
+                },
+                Asset {
+                    name: "Ultratone-Setup-2.2.4.exe".into(),
+                    digest: None,
+                    size: 300,
+                },
+            ];
+            let (picked, installer) = pick_asset(assets).expect("asset");
+            assert!(installer);
+            assert_eq!(picked.name, "Ultratone-Setup-2.2.4.exe");
+
+            let (fallback, installer) = pick_asset(vec![Asset {
                 name: "Ultratone.exe".into(),
                 digest: None,
                 size: 200,
-            },
-            Asset {
-                name: "Ultratone-Setup-2.2.4.exe".into(),
-                digest: None,
-                size: 300,
-            },
-        ];
-        let (picked, installer) = pick_asset(assets).expect("asset");
-        assert!(installer);
-        assert_eq!(picked.name, "Ultratone-Setup-2.2.4.exe");
-
-        let (fallback, installer) = pick_asset(vec![Asset {
-            name: "Ultratone.exe".into(),
-            digest: None,
-            size: 200,
-        }])
-        .expect("fallback");
-        assert!(!installer);
-        assert_eq!(fallback.name, "Ultratone.exe");
+            }])
+            .expect("fallback");
+            assert!(!installer);
+            assert_eq!(fallback.name, "Ultratone.exe");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let assets = vec![
+                Asset {
+                    name: "Ultratone-Setup-2.2.4.exe".into(),
+                    digest: None,
+                    size: 300,
+                },
+                Asset {
+                    name: "Ultratone-macOS-arm64.zip".into(),
+                    digest: None,
+                    size: 500,
+                },
+            ];
+            let (picked, installer) = pick_asset(assets).expect("macos zip");
+            assert!(installer);
+            assert_eq!(picked.name, "Ultratone-macOS-arm64.zip");
+        }
     }
 }

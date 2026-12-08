@@ -1,22 +1,28 @@
-use crate::{
-    capture::Source,
-    timing::{self, Lyrics, Position},
-};
+#[cfg(windows)]
+use crate::capture::Source;
+use crate::timing::{self, Lyrics, Position};
 use image::{AnimationDecoder, ImageDecoder, ImageReader, Limits, RgbaImage};
 use serde_json::Value;
+#[cfg(windows)]
+use std::{
+    sync::atomic::AtomicU8,
+    sync::mpsc::Receiver,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use std::{
     collections::VecDeque,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows::{
     core::{AgileReference, Interface},
     Media::{
@@ -187,6 +193,7 @@ pub struct TransportState {
     pub shuffle: Option<bool>,
     pub repeat: Option<RepeatMode>,
     pub volume: Option<f32>,
+    pub liked: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +205,63 @@ pub enum Control {
     Shuffle(bool),
     Repeat(RepeatMode),
     Volume(f32),
+    ToggleLike,
 }
+
+#[cfg(windows)]
+fn utc_ticks() -> i64 {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    116_444_736_000_000_000 + (unix.as_nanos() / 100) as i64
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Clock {
+    stamp: Option<(i64, i64)>,
+    position: Position,
+}
+
+#[cfg(any(windows, test))]
+impl Clock {
+    fn update(
+        &mut self,
+        ticks: i64,
+        stamp: i64,
+        playing: bool,
+        rate: f64,
+        now: Instant,
+        utc: i64,
+    ) -> Position {
+        if self.stamp != Some((ticks, stamp)) {
+            let age = if playing && stamp > 130_000_000_000_000_000 {
+                (utc - stamp).max(0) as f64 / 10_000_000.0
+            } else {
+                0.0
+            };
+            self.position = Position {
+                seconds: ((ticks.max(0) as f64 / 10_000_000.0) + age * rate),
+                observed: now,
+                playing,
+                rate,
+            };
+            self.stamp = Some((ticks, stamp));
+        } else if self.position.playing != playing || (self.position.rate - rate).abs() > 0.001 {
+            self.position = Position {
+                seconds: self.position.at(now),
+                observed: now,
+                playing,
+                rate,
+            };
+        }
+        self.position
+    }
+}
+
+#[cfg(windows)]
+mod win_playback {
+    use super::*;
 
 fn select(manager: &Manager, source: Source) -> Option<Session> {
     if let Ok(active) = manager.GetCurrentSession() {
@@ -243,54 +306,6 @@ fn artwork(reference: &IRandomAccessStreamReference) -> Option<Artwork> {
     let mut bytes = vec![0; count];
     reader.ReadBytes(&mut bytes).ok()?;
     Artwork::decode(&bytes)
-}
-
-fn utc_ticks() -> i64 {
-    let unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    116_444_736_000_000_000 + (unix.as_nanos() / 100) as i64
-}
-
-#[derive(Default)]
-struct Clock {
-    stamp: Option<(i64, i64)>,
-    position: Position,
-}
-
-impl Clock {
-    fn update(
-        &mut self,
-        ticks: i64,
-        stamp: i64,
-        playing: bool,
-        rate: f64,
-        now: Instant,
-        utc: i64,
-    ) -> Position {
-        if self.stamp != Some((ticks, stamp)) {
-            let age = if playing && stamp > 130_000_000_000_000_000 {
-                (utc - stamp).max(0) as f64 / 10_000_000.0
-            } else {
-                0.0
-            };
-            self.position = Position {
-                seconds: ((ticks.max(0) as f64 / 10_000_000.0) + age * rate),
-                observed: now,
-                playing,
-                rate,
-            };
-            self.stamp = Some((ticks, stamp));
-        } else if self.position.playing != playing || (self.position.rate - rate).abs() > 0.001 {
-            self.position = Position {
-                seconds: self.position.at(now),
-                observed: now,
-                playing,
-                rate,
-            };
-        }
-        self.position
-    }
 }
 
 fn endpoint_device() -> Option<IMMDevice> {
@@ -411,7 +426,7 @@ pub fn start(
         let mut previous_source = None;
         let mut last_vol_poll = Instant::now() - Duration::from_secs(1);
         loop {
-            let source = Source::ALL[selected.load(Ordering::Relaxed) as usize];
+            let source = Source::from_u8(selected.load(Ordering::Relaxed));
             if previous_source != Some(source) {
                 track = None;
                 clock = Clock::default();
@@ -582,6 +597,7 @@ pub fn start(
                                 let _ = op.join();
                             }
                         }
+                        Control::ToggleLike => {}
                     }
                 }
             } else {
@@ -610,6 +626,17 @@ pub fn start(
         }
     });
 }
+}
+
+#[cfg(windows)]
+pub use win_playback::start;
+
+#[cfg(target_os = "macos")]
+#[path = "playback_macos.rs"]
+mod mac_playback;
+
+#[cfg(target_os = "macos")]
+pub use mac_playback::start;
 
 fn fold_latin(c: char) -> char {
     match c {

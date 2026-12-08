@@ -1,14 +1,18 @@
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc, Mutex,
-    },
+    sync::atomic::{AtomicU8, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+#[cfg(windows)]
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+#[cfg(windows)]
 use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,9 +25,11 @@ pub enum Source {
     Edge,
     Firefox,
     Sample,
+    Music,
 }
 
 impl Source {
+    #[cfg(windows)]
     pub const ALL: [Self; 6] = [
         Self::System,
         Self::Spotify,
@@ -33,6 +39,29 @@ impl Source {
         Self::Sample,
     ];
 
+    #[cfg(target_os = "macos")]
+    pub const ALL: [Self; 6] = [
+        Self::System,
+        Self::Spotify,
+        Self::Music,
+        Self::Chrome,
+        Self::Firefox,
+        Self::Sample,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::System,
+            1 => Self::Spotify,
+            2 => Self::Chrome,
+            3 => Self::Edge,
+            4 => Self::Firefox,
+            5 => Self::Sample,
+            6 => Self::Music,
+            _ => Self::System,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System audio",
@@ -41,9 +70,11 @@ impl Source {
             Self::Edge => "Edge",
             Self::Firefox => "Firefox",
             Self::Sample => "Sample",
+            Self::Music => "Apple Music",
         }
     }
 
+    #[cfg(windows)]
     fn exe(self) -> Option<&'static str> {
         match self {
             Self::Spotify => Some("spotify.exe"),
@@ -54,11 +85,13 @@ impl Source {
         }
     }
 
+    #[cfg(windows)]
     pub fn matches(self, id: &str) -> bool {
         let name = id.to_ascii_lowercase();
         match self {
             Self::System => true,
             Self::Spotify => name.contains("spotify"),
+            Self::Music => name.contains("music"),
             Self::Chrome => name.contains("chrome") || name.starts_with("chromium"),
             Self::Edge => name.contains("edge"),
             Self::Firefox => name.contains("firefox") || name.starts_with("mozilla"),
@@ -67,6 +100,7 @@ impl Source {
     }
 }
 
+#[cfg(windows)]
 pub fn process_ids(source: Source) -> Vec<u32> {
     let Some(executable) = source.exe() else {
         return Vec::new();
@@ -100,6 +134,7 @@ pub fn process_ids(source: Source) -> Vec<u32> {
     ids
 }
 
+#[cfg(windows)]
 pub fn process(source: Source) -> Option<u32> {
     let executable = source.exe()?;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
@@ -188,7 +223,7 @@ impl Signal {
     }
 }
 
-struct Spectrum {
+pub(crate) struct Spectrum {
     stereo: [Complex32; SIZE],
     fft_bins: [Complex32; SIZE],
     window: [f32; SIZE],
@@ -199,7 +234,7 @@ struct Spectrum {
 }
 
 impl Spectrum {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let fft = FftPlanner::new().plan_fft_forward(SIZE);
         let scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
         Self {
@@ -222,23 +257,63 @@ impl Spectrum {
         }
     }
 
-    fn push(&mut self, little_endian: &[u8]) {
+    #[cfg(any(windows, test))]
+    pub(crate) fn push(&mut self, little_endian: &[u8]) {
         for stereo in little_endian.chunks_exact(8) {
             let left = f32::from_le_bytes(stereo[..4].try_into().unwrap());
             let right = f32::from_le_bytes(stereo[4..].try_into().unwrap());
-            let finite = |sample: f32| {
-                if sample.is_finite() {
-                    sample.clamp(-16.0, 16.0)
-                } else {
-                    0.0
-                }
-            };
-            self.stereo[self.index] = Complex32::new(finite(left), finite(right));
-            self.index = (self.index + 1) % SIZE;
+            self.push_pair(left, right);
         }
     }
 
-    fn signal(&mut self) -> Signal {
+    #[inline]
+    fn push_pair(&mut self, left: f32, right: f32) {
+        let finite = |sample: f32| {
+            if sample.is_finite() {
+                sample.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            }
+        };
+        self.stereo[self.index] = Complex32::new(finite(left), finite(right));
+        self.index = (self.index + 1) % SIZE;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn push_interleaved(&mut self, samples: &[f32], channels: usize, sample_rate: f64) {
+        if channels == 0 || samples.is_empty() || sample_rate <= 1.0 {
+            return;
+        }
+        let frames_in = samples.len() / channels;
+        if frames_in == 0 {
+            return;
+        }
+        let step = sample_rate / SAMPLE_RATE as f64;
+        if (step - 1.0).abs() < 0.01 {
+            for f in 0..frames_in {
+                let l = samples[f * channels];
+                let r = if channels >= 2 { samples[f * channels + 1] } else { l };
+                self.push_pair(l, r);
+            }
+            return;
+        }
+        let out_frames = ((frames_in as f64 / step).round() as usize).max(1);
+        for o in 0..out_frames {
+            let pos = (o as f64 * step).min((frames_in - 1) as f64);
+            let i0 = pos.floor() as usize;
+            let i1 = (i0 + 1).min(frames_in - 1);
+            let frac = (pos - i0 as f64) as f32;
+            let l = samples[i0 * channels] * (1.0 - frac) + samples[i1 * channels] * frac;
+            let r = if channels >= 2 {
+                samples[i0 * channels + 1] * (1.0 - frac) + samples[i1 * channels + 1] * frac
+            } else {
+                l
+            };
+            self.push_pair(l, r);
+        }
+    }
+
+    pub(crate) fn signal(&mut self) -> Signal {
         for (i, item) in self.fft_bins.iter_mut().enumerate() {
             *item = self.stereo[(self.index + i) % SIZE] * self.window[i];
         }
@@ -272,6 +347,14 @@ impl Spectrum {
 
 pub type Latest = Arc<Mutex<(Signal, Instant)>>;
 
+#[cfg(target_os = "macos")]
+#[path = "capture_macos.rs"]
+mod mac_capture;
+
+#[cfg(target_os = "macos")]
+pub use mac_capture::start;
+
+#[cfg(windows)]
 pub fn start(selected: Arc<AtomicU8>, latest: Latest, status: Arc<Mutex<String>>) {
     thread::spawn(move || {
         if let Err(error) = wasapi::initialize_mta().ok() {
@@ -281,7 +364,7 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, status: Arc<Mutex<String>>
         let mut spectrum = Spectrum::new();
         loop {
             let index = selected.load(Ordering::Relaxed);
-            let source = Source::ALL[index as usize];
+            let source = Source::from_u8(index);
             if source == Source::Sample {
                 thread::sleep(Duration::from_millis(40));
                 continue;
@@ -309,6 +392,7 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, status: Arc<Mutex<String>>
     });
 }
 
+#[cfg(windows)]
 fn capture(
     source: Source,
     pid: Option<u32>,

@@ -1,59 +1,16 @@
-use crate::{
-    playback::Artwork,
-    wallpaper::{sun_pulse, SandFlow, Wallpaper},
-    wallpaper_video::VideoFrame,
-};
+use crate::wallpaper_video::VideoFrame;
 use image::RgbaImage;
-use std::{collections::HashMap, sync::Arc};
-use windows::{
-    core::{w, Interface, Result, PCWSTR},
-    Win32::{
-        Foundation::{E_FAIL, HWND},
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        },
-    },
-};
-use windows_numerics::{Matrix3x2, Vector2};
+#[cfg(windows)]
+use crate::{playback::Artwork, wallpaper::Wallpaper};
+#[cfg(windows)]
+use std::sync::Arc;
 
-pub type Rect = D2D_RECT_F;
 pub type Color = [f32; 3];
 pub const WHITE: Color = [0.98, 0.97, 1.0];
 pub const INK: Color = [0.055, 0.047, 0.052];
 
-pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
-}
-pub fn point(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
-}
-pub fn identity() -> Matrix3x2 {
-    Matrix3x2 {
-        M11: 1.0,
-        M12: 0.0,
-        M21: 0.0,
-        M22: 1.0,
-        M31: 0.0,
-        M32: 0.0,
-    }
-}
 pub fn blend(a: Color, b: Color, t: f32) -> Color {
     std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
-}
-fn rgba(c: Color, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: c[0],
-        g: c[1],
-        b: c[2],
-        a: a.clamp(0.0, 1.0),
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,53 +22,129 @@ pub enum Font {
     LightItalic,
 }
 
-impl Font {
-    fn props(self) -> (PCWSTR, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
-        match self {
-            Self::Sans => (
-                w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-            ),
-            Self::Bold => (
-                w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-            ),
-            Self::Heavy => (
-                w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_BLACK,
-                DWRITE_FONT_STYLE_NORMAL,
-            ),
-            Self::Mono => (
-                w!("Consolas"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-            ),
-            Self::LightItalic => (
-                w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_LIGHT,
-                DWRITE_FONT_STYLE_ITALIC,
-            ),
-        }
-    }
-}
-
-type Label = (IDWriteTextLayout, f32, f32);
-
-struct SandWallpaper {
-    base: ID2D1Bitmap,
-    highlights: ID2D1Bitmap,
-    sand: ID2D1Bitmap,
-    flow: SandFlow,
-}
-
 pub enum Art {
     Still,
     Blur,
 }
 
-pub struct Painter {
+pub(crate) fn blur_video_frame(frame: &VideoFrame) -> RgbaImage {
+    let fw = frame.width.max(1);
+    let fh = frame.height.max(1);
+    let max_dim = fw.max(fh);
+    let tw = ((fw as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fw);
+    let th = ((fh as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fh);
+    let small = RgbaImage::from_fn(tw, th, |x, y| {
+        let sx = (x * fw / tw).min(fw - 1);
+        let sy = (y * fh / th).min(fh - 1);
+        let idx = ((sy * fw + sx) as usize) * 4;
+        if let Some(px) = frame.pixels.get(idx..idx + 3) {
+            image::Rgba([px[2], px[1], px[0], 255])
+        } else {
+            image::Rgba([16, 14, 24, 255])
+        }
+    });
+    image::imageops::blur(&small, 9.0)
+}
+
+#[cfg(target_os = "macos")]
+#[path = "paint_macos.rs"]
+mod imp;
+
+pub use imp::*;
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::wallpaper::{sun_pulse, SandFlow};
+    use std::collections::HashMap;
+    use windows::{
+        core::{w, Interface, PCWSTR},
+        Win32::{
+            Foundation::{E_FAIL, HWND},
+            Graphics::{
+                Direct2D::{Common::*, *},
+                DirectWrite::*,
+                Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            },
+        },
+    };
+    use windows_numerics::{Matrix3x2, Vector2};
+
+    pub type Result<T> = windows::core::Result<T>;
+    pub type Rect = D2D_RECT_F;
+
+    pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+    pub fn point(x: f32, y: f32) -> Vector2 {
+        Vector2 { X: x, Y: y }
+    }
+    pub fn identity() -> Matrix3x2 {
+        Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        }
+    }
+    fn rgba(c: Color, a: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: c[0],
+            g: c[1],
+            b: c[2],
+            a: a.clamp(0.0, 1.0),
+        }
+    }
+
+    impl Font {
+        fn props(self) -> (PCWSTR, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE) {
+            match self {
+                Self::Sans => (
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ),
+                Self::Bold => (
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ),
+                Self::Heavy => (
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_BLACK,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ),
+                Self::Mono => (
+                    w!("Consolas"),
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ),
+                Self::LightItalic => (
+                    w!("Segoe UI"),
+                    DWRITE_FONT_WEIGHT_LIGHT,
+                    DWRITE_FONT_STYLE_ITALIC,
+                ),
+            }
+        }
+    }
+
+    type Label = (IDWriteTextLayout, f32, f32);
+
+    struct SandWallpaper {
+        base: ID2D1Bitmap,
+        highlights: ID2D1Bitmap,
+        sand: ID2D1Bitmap,
+        flow: SandFlow,
+    }
+
+    pub struct Painter {
     pub target: ID2D1RenderTarget,
     window_target: Option<ID2D1HwndRenderTarget>,
     pub hardware: bool,
@@ -1663,22 +1696,105 @@ impl Painter {
         }
     }
 }
+}
 
-fn blur_video_frame(frame: &VideoFrame) -> RgbaImage {
-    let fw = frame.width.max(1);
-    let fh = frame.height.max(1);
-    let max_dim = fw.max(fh);
-    let tw = ((fw as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fw);
-    let th = ((fh as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fh);
-    let small = RgbaImage::from_fn(tw, th, |x, y| {
-        let sx = (x * fw / tw).min(fw - 1);
-        let sy = (y * fh / th).min(fh - 1);
-        let idx = ((sy * fw + sx) as usize) * 4;
-        if let Some(px) = frame.pixels.get(idx..idx + 3) {
-            image::Rgba([px[2], px[1], px[0], 255])
-        } else {
-            image::Rgba([16, 14, 24, 255])
+#[cfg(test)]
+pub(crate) struct TestSurface {
+    painter: std::mem::ManuallyDrop<Painter>,
+    #[cfg(windows)]
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    #[cfg(windows)]
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    #[cfg(windows)]
+    old: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    #[cfg(windows)]
+    bits: *const u8,
+    #[cfg(windows)]
+    len: usize,
+}
+
+#[cfg(test)]
+impl TestSurface {
+    pub fn new(width: usize, height: usize) -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
+            let mut bits = std::ptr::null_mut();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = unsafe { CreateCompatibleDC(None) };
+            let bitmap =
+                unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+                    .unwrap();
+            let old = unsafe { SelectObject(dc, bitmap.into()) };
+            let painter = Painter::for_dc(
+                dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                },
+            )
+            .unwrap();
+            Self {
+                painter: std::mem::ManuallyDrop::new(painter),
+                dc,
+                bitmap,
+                old,
+                bits: bits.cast(),
+                len: width * height * 4,
+            }
         }
-    });
-    image::imageops::blur(&small, 9.0)
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                painter: std::mem::ManuallyDrop::new(
+                    Painter::offscreen(width as u32, height as u32).unwrap(),
+                ),
+            }
+        }
+    }
+
+    pub fn painter(&mut self) -> &mut Painter {
+        &mut self.painter
+    }
+
+    pub fn bgra(&self) -> Vec<u8> {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            std::slice::from_raw_parts(self.bits, self.len).to_vec()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.painter.snapshot_bgra()
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSurface {
+    fn drop(&mut self) {
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.painter);
+            #[cfg(windows)]
+            {
+                use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bitmap.into());
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
 }

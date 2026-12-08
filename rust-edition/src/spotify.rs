@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+#[cfg(windows)]
 use windows::{
     core::{w, PCWSTR},
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
@@ -290,20 +291,29 @@ fn authorize(id: &str, agent: &ureq::Agent) -> Result<Token, String> {
             "user-read-currently-playing user-library-read user-library-modify user-read-playback-state user-modify-playback-state",
         ),
     ]);
-    let command: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
-    if unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(command.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-        .0 as isize
-    } <= 32
+    #[cfg(windows)]
     {
-        return Err("Could not open your browser for Spotify authorization.".into());
+        let command: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+        if unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(command.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+            .0 as isize
+        } <= 32
+        {
+            return Err("Could not open your browser for Spotify authorization.".into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !crate::macos::open_url(url.as_str()) {
+            return Err("Could not open your browser for Spotify authorization.".into());
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {

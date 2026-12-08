@@ -1,9 +1,8 @@
 // Windows names these control-type constants in PascalCase.
 #![allow(non_upper_case_globals)]
-use crate::{
-    capture::{self, Source},
-    playback::Row,
-};
+#[cfg(windows)]
+use crate::capture::{self, Source};
+use crate::playback::Row;
 use std::{
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -12,7 +11,9 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(windows)]
 use windows::core::BOOL;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, LPARAM},
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
@@ -27,6 +28,10 @@ pub struct Queue {
     pub rows: Vec<Row>,
     pub exposed: bool,
 }
+
+#[cfg(windows)]
+mod win_queue {
+use super::*;
 
 fn spotify_window(pid: u32) -> Option<HWND> {
     unsafe extern "system" fn visit(window: HWND, arg: LPARAM) -> BOOL {
@@ -77,7 +82,7 @@ impl Node {
     }
 }
 
-fn queue_heading(name: &str) -> bool {
+pub fn queue_heading(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "next in queue" | "next up" | "next from" | "queue"
@@ -257,7 +262,7 @@ pub fn start(source: Arc<AtomicU8>, latest: Arc<Mutex<Queue>>) {
             return;
         };
         loop {
-            let selected = Source::ALL[source.load(Ordering::Relaxed) as usize];
+            let selected = Source::from_u8(source.load(Ordering::Relaxed));
             let queue = if matches!(selected, Source::Spotify | Source::System) {
                 capture::process(Source::Spotify)
                     .and_then(spotify_window)
@@ -299,4 +304,16 @@ mod tests {
         assert!(queue.exposed && !queue.rows.is_empty());
         assert!(queue.rows.iter().any(|row| !row.artist.is_empty()));
     }
+}
+}
+#[cfg(windows)]
+pub use win_queue::start;
+
+#[cfg(target_os = "macos")]
+pub fn start(source: Arc<AtomicU8>, latest: Arc<Mutex<Queue>>) {
+    thread::spawn(move || loop {
+        let _ = source.load(Ordering::Relaxed);
+        *latest.lock().unwrap() = Queue::default();
+        thread::sleep(Duration::from_secs(3));
+    });
 }

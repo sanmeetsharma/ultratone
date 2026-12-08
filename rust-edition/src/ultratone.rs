@@ -1,9 +1,17 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 mod capture;
 mod constellation;
+#[cfg(target_os = "macos")]
+#[path = "host_macos.rs"]
+mod host;
 mod lyric_sources;
 mod lyricsplus;
+#[cfg(target_os = "macos")]
+mod macos;
 mod paint;
 mod playback;
 mod queue;
@@ -37,45 +45,15 @@ use std::{
 };
 use timing::{Lyrics, Position};
 use wallpaper::{CustomKind, CustomWallpaper, Wallpaper};
-use windows::{
-    core::{w, Error, Result},
-    Win32::{
-        Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT,
-            WAIT_FAILED, WPARAM,
-        },
-        Graphics::Gdi::{
-            BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect,
-            MonitorFromPoint, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
-            MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-        },
-        System::{
-            Com::{
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-            },
-            LibraryLoader::GetModuleHandleW,
-            Threading::{
-                CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
-            },
-        },
-        UI::{
-            HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
-            Shell::{
-                Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
-                ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, TaskbarList,
-                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
-            },
-            WindowsAndMessaging::*,
-        },
-    },
-};
+#[cfg(windows)]
+use win_host as host;
+#[cfg(windows)]
+type HostResult<T> = windows::core::Result<T>;
+#[cfg(not(windows))]
+type HostResult<T> = paint::Result<T>;
 
 const TITLE_COLOR: [f32; 3] = [0.99, 0.485, 0.40];
 const MUTE: [f32; 3] = [0.71, 0.69, 0.75];
-const CLASS: windows::core::PCWSTR = w!("Ultratone.Native.Frame.2");
 
 fn http_agent() -> ureq::Agent {
     http_agent_with_timeout(8)
@@ -177,6 +155,14 @@ enum Action {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum KeyCommand {
+    Escape,
+    Space,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
 enum DragTarget {
     Seek { bar: Rect, duration: f64 },
     Volume { bar: Rect },
@@ -191,8 +177,14 @@ fn overlay_opacity(pointer: Option<(isize, Instant)>, now: Instant) -> f32 {
 }
 
 struct App {
-    window: HWND,
-    taskbar: Option<ITaskbarList2>,
+    #[cfg(windows)]
+    window: windows::Win32::Foundation::HWND,
+    #[cfg(windows)]
+    taskbar: Option<windows::Win32::UI::Shell::ITaskbarList2>,
+    #[cfg(target_os = "macos")]
+    mac_window: Option<macos::id>,
+    #[cfg(target_os = "macos")]
+    mac_view: Option<macos::id>,
     directory: PathBuf,
     settings: Settings,
     update: update::State,
@@ -256,6 +248,7 @@ struct App {
     volume_bar: Option<Rect>,
     canvas: Option<Painter>,
     size: (u32, u32),
+    scale_milli: u32,
     hits: Vec<(Rect, Action)>,
 }
 
@@ -313,8 +306,14 @@ impl App {
         let spotify = spotify::Connector::start(source.clone());
         playback::lyric_worker(directory.join("Lyrics"), requests.clone(), send);
         Self {
-            window: HWND::default(),
+            #[cfg(windows)]
+            window: windows::Win32::Foundation::HWND::default(),
+            #[cfg(windows)]
             taskbar: None,
+            #[cfg(target_os = "macos")]
+            mac_window: None,
+            #[cfg(target_os = "macos")]
+            mac_view: None,
             directory,
             settings,
             update: update::State::Checking,
@@ -383,6 +382,7 @@ impl App {
             volume_bar: None,
             canvas: None,
             size: (0, 0),
+            scale_milli: 1000,
             hits: Vec::with_capacity(28),
         }
     }
@@ -430,8 +430,81 @@ impl App {
                 (self.settings.source == Source::Spotify)
                     .then(|| self.spotify_queue.as_ref().and_then(|q| q.liked))
                     .flatten()
-            });
+            })
+            .or(transport.liked);
         (shuffle, repeat, volume, liked)
+    }
+
+    pub(crate) fn on_pointer_move(&mut self, x: f32, _y: f32, packed: isize) {
+        self.pointer = Some((packed, Instant::now()));
+        if let Some(drag) = self.drag {
+            self.apply_drag_x(drag, x);
+        }
+    }
+
+    pub(crate) fn on_pointer_down(&mut self, x: f32, y: f32, packed: isize) -> bool {
+        self.pointer = Some((packed, Instant::now()));
+        if !self.open && self.track.is_some() {
+            if let Some(bar) = self.seek_bar.filter(|b| inside(*b, x, y)) {
+                let drag = DragTarget::Seek {
+                    bar,
+                    duration: self.seek_duration,
+                };
+                self.drag = Some(drag);
+                self.apply_drag_x(drag, x);
+                return true;
+            }
+            if let Some(bar) = self.volume_bar.filter(|b| inside(*b, x, y)) {
+                let drag = DragTarget::Volume { bar };
+                self.drag = Some(drag);
+                self.apply_drag_x(drag, x);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn on_drag_cancel(&mut self) {
+        self.drag = None;
+    }
+
+    pub(crate) fn on_pointer_up(&mut self, x: f32, y: f32) {
+        if let Some(drag) = self.drag.take() {
+            self.apply_drag_x(drag, x);
+            return;
+        }
+        let action = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(bounds, _)| inside(*bounds, x, y))
+            .map(|(_, action)| *action)
+            .or_else(|| {
+                let (w, h) = self.size;
+                (!self.open
+                    && self.settings.template == 0
+                    && self.track.is_some()
+                    && overlay_opacity(self.pointer, Instant::now()) > 0.0
+                    && record::disc_hit(w as f32, h as f32, x, y))
+                .then_some(Action::Transport(Control::Toggle))
+            });
+        if let Some(action) = action {
+            self.act(action);
+        }
+    }
+
+    pub(crate) fn on_key_action(&mut self, key: KeyCommand) {
+        let action = match key {
+            KeyCommand::Escape if self.open => Some(Action::Resume),
+            KeyCommand::Escape => Some(Action::Settings),
+            KeyCommand::Space if !self.open => Some(Action::Transport(Control::Toggle)),
+            KeyCommand::Left if !self.open => Some(Action::Transport(Control::Previous)),
+            KeyCommand::Right if !self.open => Some(Action::Transport(Control::Next)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.act(action);
+        }
     }
 
     fn apply_drag_x(&mut self, drag: DragTarget, x: f32) {
@@ -463,7 +536,7 @@ impl App {
     }
 
     fn pick_custom_wallpaper(&mut self) {
-        let picked = unsafe { pick_wallpaper_dialog(self.window, self.taskbar.as_ref()) };
+        let picked = host::pick_wallpaper(self);
         if let Some(path) = picked {
             if let Err(err) = self.install_custom_wallpaper(&path) {
                 self.wallpaper_error = Some(err);
@@ -507,9 +580,7 @@ impl App {
             }
             Action::Update => {}
             Action::Resume => self.open = false,
-            Action::Exit => unsafe {
-                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
+            Action::Exit => host::request_exit(self),
             Action::Template(i) => {
                 self.settings.template = i;
                 self.save();
@@ -579,18 +650,9 @@ impl App {
                     .credits
                     .get(index)
                     .and_then(|credit| credit.url.as_ref())
+                    .cloned()
                 {
-                    let wide: Vec<u16> = link.encode_utf16().chain([0]).collect();
-                    unsafe {
-                        ShellExecuteW(
-                            Some(self.window),
-                            w!("open"),
-                            windows::core::PCWSTR(wide.as_ptr()),
-                            None,
-                            None,
-                            SW_SHOWNORMAL,
-                        );
-                    }
+                    host::open_url(self, &link);
                 }
             }
             Action::Transport(control) => {
@@ -739,23 +801,38 @@ impl App {
                     ) {
                         connector.set_liked(tid, desired);
                         self.liked_override = Some((desired, now));
+                    } else if cfg!(target_os = "macos") {
+                        let _ = self.controls.try_send(Control::ToggleLike);
+                        self.liked_override = Some((desired, now));
                     } else {
                         self.hud_note = Some((
                             "Link Spotify in Settings or Spicetify to save Liked Songs.".into(),
                             now,
                         ));
                     }
+                } else if self.settings.source == Source::Music
+                    || (self.settings.source == Source::System
+                        && self
+                            .track
+                            .as_ref()
+                            .is_some_and(|t| t.id.starts_with("music:")))
+                {
+                    let desired = !self.effective_hud_values(now).3.unwrap_or(false);
+                    let _ = self.controls.try_send(Control::ToggleLike);
+                    self.liked_override = Some((desired, now));
                 } else {
                     self.hud_note = Some((
-                        "Liked Songs sync is only available for Spotify on Windows.".into(),
+                        if cfg!(target_os = "macos") {
+                            "Liked Songs sync works with Apple Music or Spotify.".into()
+                        } else {
+                            "Liked Songs sync is only available for Spotify on Windows.".into()
+                        },
                         now,
                     ));
                 }
             }
         }
-        unsafe {
-            let _ = InvalidateRect(Some(self.window), None, false);
-        }
+        host::invalidate(self);
     }
 
     fn tick(&mut self, now: Instant) {
@@ -896,20 +973,18 @@ impl App {
         self.audio.activity = step(self.audio.activity, signal.activity);
     }
 
-    fn render(&mut self) -> Result<()> {
+    fn render(&mut self) -> HostResult<()> {
         let now = Instant::now();
         self.tick(now);
-        let mut dimensions = RECT::default();
-        unsafe {
-            GetClientRect(self.window, &mut dimensions)?;
-        }
-        let (w, h) = (dimensions.right as u32, dimensions.bottom as u32);
+        let (w, h, scale) = host::surface_metrics(self);
         if w == 0 || h == 0 {
             return Ok(());
         }
-        if self.canvas.is_none() || self.size != (w, h) {
-            self.canvas = Some(Painter::new(self.window, w, h, self.settings.hardware)?);
+        let scale_milli = (scale * 1000.0).round() as u32;
+        if self.canvas.is_none() || self.size != (w, h) || self.scale_milli != scale_milli {
+            self.canvas = Some(host::create_painter(self, w, h, scale)?);
             self.size = (w, h);
+            self.scale_milli = scale_milli;
         }
         let width = w as f32;
         let height = h as f32;
@@ -976,7 +1051,11 @@ impl App {
         } else if spotify && self.queue_copy.exposed {
             "No upcoming tracks exposed"
         } else if spotify {
-            "Open the queue in Spotify for Windows"
+            if cfg!(target_os = "macos") {
+                "Link Spotify or Spicetify in Settings for queue"
+            } else {
+                "Open the queue in Spotify for Windows"
+            }
         } else {
             "Queue data depends on the player"
         };
@@ -1044,6 +1123,15 @@ impl App {
                                 .and_then(|q| q.current_id.as_ref())
                                 .is_some()
                             || self.spotify.is_some()
+                            || cfg!(target_os = "macos")
+                    }
+                    Source::Music => cfg!(target_os = "macos"),
+                    Source::System => {
+                        cfg!(target_os = "macos")
+                            && self
+                                .track
+                                .as_ref()
+                                .is_some_and(|t| t.id.starts_with("music:"))
                     }
                     _ => false,
                 };
@@ -1238,6 +1326,7 @@ impl App {
                 self.report_previous = None;
             }
         }
+        host::present(self, self.canvas.as_ref().unwrap(), scale);
         Ok(())
     }
 }
@@ -1985,7 +2074,13 @@ fn draw_settings(
         WHITE,
         1.0,
     );
-    let description = if p.hardware {
+    let description = if cfg!(target_os = "macos") {
+        if p.hardware {
+            "CoreGraphics Retina rendering is active."
+        } else {
+            "Software backing rendering is active."
+        }
+    } else if p.hardware {
         "Direct2D GPU rendering is active."
     } else if settings.hardware {
         "GPU target unavailable. Using Direct2D software rendering."
@@ -2031,7 +2126,28 @@ fn draw_settings(
     }
 }
 
-unsafe fn pick_wallpaper_dialog(window: HWND, taskbar: Option<&ITaskbarList2>) -> Option<PathBuf> {
+#[cfg(windows)]
+unsafe fn pick_wallpaper_dialog(
+    window: windows::Win32::Foundation::HWND,
+    taskbar: Option<&windows::Win32::UI::Shell::ITaskbarList2>,
+) -> Option<PathBuf> {
+    use windows::{
+        core::{w, Result},
+        Win32::{
+            Graphics::Gdi::InvalidateRect,
+            System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            UI::{
+                Shell::{
+                    Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
+                    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
+                },
+                WindowsAndMessaging::{
+                    SetForegroundWindow, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST,
+                    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                },
+            },
+        },
+    };
     if let Some(tb) = taskbar {
         let _ = tb.MarkFullscreenWindow(window, false);
     }
@@ -2175,7 +2291,119 @@ fn import_custom_wallpaper(
     ))
 }
 
-fn monitor() -> RECT {
+fn inside(bounds: Rect, x: f32, y: f32) -> bool {
+    (bounds.left..bounds.right).contains(&x) && (bounds.top..bounds.bottom).contains(&y)
+}
+
+#[cfg(windows)]
+mod win_host {
+    use super::*;
+    use windows::{
+        core::{w, Error, Result},
+        Win32::{
+            Foundation::{
+                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT,
+                RECT, WAIT_FAILED, WPARAM,
+            },
+            Graphics::Gdi::{
+                BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect,
+                MonitorFromPoint, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
+                MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+            },
+            System::{
+                Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_APARTMENTTHREADED,
+                },
+                LibraryLoader::GetModuleHandleW,
+                Threading::{
+                    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+                },
+            },
+            UI::{
+                HiDpi::{
+                    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                },
+                Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+                Shell::{
+                    ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+                    TaskbarList,
+                },
+                WindowsAndMessaging::*,
+            },
+        },
+    };
+
+    const CLASS: windows::core::PCWSTR = w!("Ultratone.Native.Frame.2");
+
+    pub(super) fn surface_metrics(app: &App) -> (u32, u32, f64) {
+        let mut dimensions = RECT::default();
+        unsafe {
+            let _ = GetClientRect(app.window, &mut dimensions);
+        }
+        (
+            dimensions.right.max(0) as u32,
+            dimensions.bottom.max(0) as u32,
+            1.0,
+        )
+    }
+
+    pub(super) fn create_painter(
+        app: &App,
+        w: u32,
+        h: u32,
+        _scale: f64,
+    ) -> Result<Painter> {
+        Painter::new(app.window, w, h, app.settings.hardware)
+    }
+
+    pub(super) fn present(_app: &App, _painter: &Painter, _scale: f64) {}
+
+    pub(super) fn invalidate(app: &App) {
+        unsafe {
+            let _ = InvalidateRect(Some(app.window), None, false);
+        }
+    }
+
+    pub(super) fn open_url(app: &App, link: &str) {
+        let wide: Vec<u16> = link.encode_utf16().chain([0]).collect();
+        unsafe {
+            ShellExecuteW(
+                Some(app.window),
+                w!("open"),
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub(super) fn request_exit(app: &App) {
+        unsafe {
+            let _ = PostMessageW(Some(app.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub(super) fn pick_wallpaper(app: &mut App) -> Option<PathBuf> {
+        unsafe { super::pick_wallpaper_dialog(app.window, app.taskbar.as_ref()) }
+    }
+
+    pub(super) fn show_error(title: &str, message: &str) {
+        let caption: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                windows::core::PCWSTR(text.as_ptr()),
+                windows::core::PCWSTR(caption.as_ptr()),
+                MB_ICONERROR,
+            );
+        }
+    }
+
+    fn monitor() -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -2195,11 +2423,7 @@ fn monitor() -> RECT {
     }
 }
 
-fn inside(bounds: Rect, x: f32, y: f32) -> bool {
-    (bounds.left..bounds.right).contains(&x) && (bounds.top..bounds.bottom).contains(&y)
-}
-
-unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(l.0 as *const CREATESTRUCTW);
         SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -2256,84 +2480,44 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             );
         }
         WM_MOUSEMOVE => {
-            (*app).pointer = Some((l.0, Instant::now()));
-            if let Some(drag) = (*app).drag {
-                let x = (l.0 as u16 as i16) as f32;
-                (*app).apply_drag_x(drag, x);
-            }
+            let x = (l.0 as u16 as i16) as f32;
+            let y = ((l.0 >> 16) as u16 as i16) as f32;
+            (*app).on_pointer_move(x, y, l.0);
             let _ = InvalidateRect(Some(window), None, false);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            (*app).pointer = Some((l.0, Instant::now()));
             let x = (l.0 as u16 as i16) as f32;
             let y = ((l.0 >> 16) as u16 as i16) as f32;
-            if !(*app).open && (*app).track.is_some() {
-                if let Some(bar) = (*app).seek_bar.filter(|b| inside(*b, x, y)) {
-                    let drag = DragTarget::Seek {
-                        bar,
-                        duration: (*app).seek_duration,
-                    };
-                    (*app).drag = Some(drag);
-                    SetCapture(window);
-                    (*app).apply_drag_x(drag, x);
-                    return LRESULT(0);
-                }
-                if let Some(bar) = (*app).volume_bar.filter(|b| inside(*b, x, y)) {
-                    let drag = DragTarget::Volume { bar };
-                    (*app).drag = Some(drag);
-                    SetCapture(window);
-                    (*app).apply_drag_x(drag, x);
-                    return LRESULT(0);
-                }
+            if (*app).on_pointer_down(x, y, l.0) {
+                SetCapture(window);
             }
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
-            (*app).drag = None;
+            (*app).on_drag_cancel();
         }
         WM_LBUTTONUP => {
-            if let Some(drag) = (*app).drag.take() {
-                let x = (l.0 as u16 as i16) as f32;
-                (*app).apply_drag_x(drag, x);
-                let _ = ReleaseCapture();
-                return LRESULT(0);
-            }
+            let was_drag = (*app).drag.is_some();
             let x = (l.0 as u16 as i16) as f32;
             let y = ((l.0 >> 16) as u16 as i16) as f32;
-            let action = (*app)
-                .hits
-                .iter()
-                .rev()
-                .find(|(bounds, _)| inside(*bounds, x, y))
-                .map(|(_, action)| *action)
-                .or_else(|| {
-                    let app = &*app;
-                    let (w, h) = app.size;
-                    (!app.open
-                        && app.settings.template == 0
-                        && app.track.is_some()
-                        && overlay_opacity(app.pointer, Instant::now()) > 0.0
-                        && record::disc_hit(w as f32, h as f32, x, y))
-                    .then_some(Action::Transport(Control::Toggle))
-                });
-            if let Some(action) = action {
-                (*app).act(action);
+            (*app).on_pointer_up(x, y);
+            if was_drag {
+                let _ = ReleaseCapture();
             }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            let action = match w.0 {
-                0x1b if (*app).open => Some(Action::Resume),
-                0x1b => Some(Action::Settings),
-                0x20 if !(*app).open => Some(Action::Transport(Control::Toggle)),
-                0x25 if !(*app).open => Some(Action::Transport(Control::Previous)),
-                0x27 if !(*app).open => Some(Action::Transport(Control::Next)),
+            let cmd = match w.0 {
+                0x1b => Some(KeyCommand::Escape),
+                0x20 => Some(KeyCommand::Space),
+                0x25 => Some(KeyCommand::Left),
+                0x27 => Some(KeyCommand::Right),
                 _ => None,
             };
-            if let Some(action) = action {
+            if let Some(cmd) = cmd {
                 if l.0 & (1 << 30) == 0 {
-                    (*app).act(action);
+                    (*app).on_key_action(cmd);
                 }
                 return LRESULT(0);
             }
@@ -2435,7 +2619,7 @@ unsafe fn pump(window: HWND, app: *const App) -> Result<()> {
     result
 }
 
-fn run() -> Result<()> {
+    pub(super) fn run() -> Result<()> {
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("SanmeetSharma.Ultratone"));
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2510,75 +2694,30 @@ fn run() -> Result<()> {
         result
     }
 }
+}
 
 fn main() {
     if let Some(result) = update::apply_args() {
         if let Err(error) = result {
-            let text: Vec<u16> = error.encode_utf16().chain([0]).collect();
-            unsafe {
-                MessageBoxW(
-                    None,
-                    windows::core::PCWSTR(text.as_ptr()),
-                    w!("Ultratone update"),
-                    MB_ICONERROR,
-                );
-            }
+            host::show_error("Ultratone update", &error);
         }
         return;
     }
-    if let Err(error) = run() {
-        let text: Vec<u16> = format!("Ultratone could not start.\n{error}")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        unsafe {
-            MessageBoxW(
-                None,
-                windows::core::PCWSTR(text.as_ptr()),
-                w!("Ultratone"),
-                MB_ICONERROR,
-            );
-        }
+    if let Err(error) = host::run() {
+        host::show_error("Ultratone", &format!("Ultratone could not start.\n{error}"));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::*;
+    use crate::paint::TestSurface;
 
     #[test]
     fn settings_layout_exposes_non_overlapping_wallpaper_and_source_controls() {
         const W: usize = 1280;
         const H: usize = 720;
-        let mut bits = std::ptr::null_mut();
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: W as i32,
-                biHeight: -(H as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let dc = unsafe { CreateCompatibleDC(None) };
-        let bitmap =
-            unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-                .unwrap();
-        let old = unsafe { SelectObject(dc, bitmap.into()) };
-        let mut painter = Painter::for_dc(
-            dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: W as i32,
-                bottom: H as i32,
-            },
-        )
-        .unwrap();
+        let mut surface = TestSurface::new(W, H);
 
         let settings = Settings {
             wallpaper: Wallpaper::Currents,
@@ -2586,9 +2725,9 @@ mod tests {
         };
         let update = update::State::Current;
         let mut hits = Vec::new();
-        painter.begin([0.022, 0.018, 0.035]);
+        surface.painter().begin([0.022, 0.018, 0.035]);
         draw_settings(
-            &mut painter,
+            surface.painter(),
             &mut hits,
             &settings,
             W as f32,
@@ -2598,14 +2737,14 @@ mod tests {
             &update,
             0.0,
         );
-        painter.end().unwrap();
+        surface.painter().end().unwrap();
 
         let available = update::State::test_available();
         let mut render_update_chip = |state: &update::State, motion: f32| -> Vec<u8> {
             let mut h_tmp = Vec::new();
-            painter.begin([0.022, 0.018, 0.035]);
+            surface.painter().begin([0.022, 0.018, 0.035]);
             draw_settings(
-                &mut painter,
+                surface.painter(),
                 &mut h_tmp,
                 &settings,
                 W as f32,
@@ -2615,11 +2754,8 @@ mod tests {
                 state,
                 motion,
             );
-            painter.end().unwrap();
-            unsafe {
-                let _ = GdiFlush();
-                std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4).to_vec()
-            }
+            surface.painter().end().unwrap();
+            surface.bgra()
         };
         let flash_dim = render_update_chip(&available, 0.0);
         let flash_bright = render_update_chip(&available, 0.60);
@@ -2695,10 +2831,7 @@ mod tests {
 
         if let Some(folder) = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from) {
             std::fs::create_dir_all(&folder).unwrap();
-            let raw = unsafe {
-                let _ = GdiFlush();
-                std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4)
-            };
+            let raw = surface.bgra();
             let rgb: Vec<u8> = raw
                 .chunks_exact(4)
                 .flat_map(|p| [p[2], p[1], p[0]])
@@ -2711,13 +2844,6 @@ mod tests {
                 image::ColorType::Rgb8,
             )
             .unwrap();
-        }
-
-        drop(painter);
-        unsafe {
-            SelectObject(dc, old);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
         }
     }
 
@@ -2876,34 +3002,7 @@ mod tests {
     fn player_hud_layout_and_controls_per_template() {
         const W: usize = 1280;
         const H: usize = 720;
-        let mut bits = std::ptr::null_mut();
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: W as i32,
-                biHeight: -(H as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let dc = unsafe { CreateCompatibleDC(None) };
-        let bitmap =
-            unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-                .unwrap();
-        let old = unsafe { SelectObject(dc, bitmap.into()) };
-        let mut painter = Painter::for_dc(
-            dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: W as i32,
-                bottom: H as i32,
-            },
-        )
-        .unwrap();
+        let mut surface = TestSurface::new(W, H);
 
         let outputs = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from);
         let art = Arc::new(
@@ -2961,8 +3060,8 @@ mod tests {
                 wallpaper_frame: None,
                 custom_image: None,
             };
-            painter.begin([0.022, 0.018, 0.035]);
-            scenes::draw(&mut painter, &f, template);
+            surface.painter().begin([0.022, 0.018, 0.035]);
+            scenes::draw(surface.painter(), &f, template);
             let hud = HudState {
                 template,
                 elapsed: 86.0,
@@ -2977,8 +3076,8 @@ mod tests {
                 note: None,
             };
             let (hits, seek_bar, volume_bar) =
-                draw_player_hud(&mut painter, W as f32, H as f32, &hud);
-            painter.end().unwrap();
+                draw_player_hud(surface.painter(), W as f32, H as f32, &hud);
+            surface.painter().end().unwrap();
 
             assert!(seek_bar.is_some(), "{tag}: missing seek bar");
             assert!(volume_bar.is_some(), "{tag}: missing volume slider");
@@ -3020,10 +3119,7 @@ mod tests {
 
             if let Some(folder) = &outputs {
                 std::fs::create_dir_all(folder).unwrap();
-                let raw = unsafe {
-                    let _ = GdiFlush();
-                    std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4)
-                };
+                let raw = surface.bgra();
                 let rgb: Vec<u8> = raw
                     .chunks_exact(4)
                     .flat_map(|p| [p[2], p[1], p[0]])
@@ -3037,13 +3133,6 @@ mod tests {
                 )
                 .unwrap();
             }
-        }
-
-        drop(painter);
-        unsafe {
-            SelectObject(dc, old);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
         }
     }
 }

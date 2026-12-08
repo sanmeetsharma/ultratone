@@ -1,29 +1,50 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    mem::ManuallyDrop,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use url::Url;
-use windows::{
-    core::{s, w, Interface, GUID, HRESULT, PCWSTR},
-    Win32::{
-        Foundation::{FreeLibrary, E_FAIL, HMODULE},
-        Media::MediaFoundation::*,
-        System::{
-            Com::StructuredStorage::{
-                PropVariantClear, PropVariantToInt64, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0,
-                PROPVARIANT_0_0_0,
+
+pub(crate) fn target_dimensions(width: u32, height: u32) -> (u32, u32) {
+    const MAX_SIDE: u32 = 1920;
+    if width <= MAX_SIDE && height <= MAX_SIDE {
+        return (width, height);
+    }
+    let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64);
+    let even = |n: f64| ((n.round() as u32) & !1).max(2);
+    (even(width as f64 * scale), even(height as f64 * scale))
+}
+
+#[cfg(target_os = "macos")]
+#[path = "wallpaper_video_macos.rs"]
+mod backend;
+
+#[cfg(windows)]
+mod backend {
+    use super::{target_dimensions, VideoFrame};
+    use std::{
+        mem::ManuallyDrop,
+        os::windows::ffi::OsStrExt,
+        path::Path,
+    };
+    use windows::{
+        core::{s, w, Interface, GUID, HRESULT, PCWSTR},
+        Win32::{
+            Foundation::{FreeLibrary, E_FAIL, HMODULE},
+            Media::MediaFoundation::*,
+            System::{
+                Com::StructuredStorage::{
+                    PropVariantClear, PropVariantToInt64, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0,
+                    PROPVARIANT_0_0_0,
+                },
+                LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+                Variant::VT_I8,
             },
-            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-            Variant::VT_I8,
         },
-    },
-};
+    };
 
 type MfStart = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type MfStop = unsafe extern "system" fn() -> HRESULT;
@@ -57,7 +78,7 @@ impl Drop for Library {
     }
 }
 
-struct Api {
+pub struct Api {
     _platform: Library,
     _reader: Library,
     shutdown: MfStop,
@@ -67,17 +88,22 @@ struct Api {
 }
 
 impl Api {
-    fn open() -> windows::core::Result<Self> {
-        let platform = Library::open(w!("mfplat.dll"))?;
-        let reader = Library::open(w!("mfreadwrite.dll"))?;
+    pub fn init_thread() -> Result<(), String> {
+        wasapi::initialize_mta()
+            .ok()
+            .map_err(|_| "Could not initialize Windows media playback.".into())
+    }
+    pub fn open() -> Result<Self, String> {
+        let platform = Library::open(w!("mfplat.dll")).map_err(|e| e.to_string())?;
+        let reader = Library::open(w!("mfreadwrite.dll")).map_err(|e| e.to_string())?;
         unsafe {
-            let start: MfStart = std::mem::transmute(platform.symbol(s!("MFStartup"))?);
-            let shutdown = std::mem::transmute(platform.symbol(s!("MFShutdown"))?);
-            let attributes = std::mem::transmute(platform.symbol(s!("MFCreateAttributes"))?);
-            let media_type = std::mem::transmute(platform.symbol(s!("MFCreateMediaType"))?);
+            let start: MfStart = std::mem::transmute(platform.symbol(s!("MFStartup")).map_err(|e| e.to_string())?);
+            let shutdown = std::mem::transmute(platform.symbol(s!("MFShutdown")).map_err(|e| e.to_string())?);
+            let attributes = std::mem::transmute(platform.symbol(s!("MFCreateAttributes")).map_err(|e| e.to_string())?);
+            let media_type = std::mem::transmute(platform.symbol(s!("MFCreateMediaType")).map_err(|e| e.to_string())?);
             let create_reader =
-                std::mem::transmute(reader.symbol(s!("MFCreateSourceReaderFromURL"))?);
-            start(MF_VERSION, MFSTARTUP_FULL).ok()?;
+                std::mem::transmute(reader.symbol(s!("MFCreateSourceReaderFromURL")).map_err(|e| e.to_string())?);
+            start(MF_VERSION, MFSTARTUP_FULL).ok().map_err(|e| e.to_string())?;
             Ok(Self {
                 _platform: platform,
                 _reader: reader,
@@ -98,22 +124,12 @@ impl Drop for Api {
     }
 }
 
-fn target_dimensions(width: u32, height: u32) -> (u32, u32) {
-    const MAX_SIDE: u32 = 1920;
-    if width <= MAX_SIDE && height <= MAX_SIDE {
-        return (width, height);
-    }
-    let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64);
-    let even = |n: f64| ((n.round() as u32) & !1).max(2);
-    (even(width as f64 * scale), even(height as f64 * scale))
-}
-
-struct Video {
+pub struct Video {
     reader: IMFSourceReader,
     width: u32,
     height: u32,
     stride: i32,
-    duration: Option<f64>,
+    pub duration: Option<f64>,
     last: f64,
     next: Option<(f64, IMFSample)>,
 }
@@ -121,7 +137,10 @@ struct Video {
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 impl Video {
-    fn open(api: &Api, path: &Path) -> windows::core::Result<Self> {
+    pub fn open(api: &Api, path: &Path) -> Result<Self, String> {
+        Self::open_win(api, path).map_err(|_| "Could not open that video (unsupported format or missing codec).".into())
+    }
+    fn open_win(api: &Api, path: &Path) -> windows::core::Result<Self> {
         unsafe {
             let mut attributes = None;
             (api.attributes)(&mut attributes, 2).ok()?;
@@ -268,7 +287,10 @@ impl Video {
         }
     }
 
-    fn frame(&mut self, position: f64) -> windows::core::Result<(Option<VideoFrame>, bool)> {
+    pub fn frame(&mut self, position: f64) -> Result<(Option<VideoFrame>, bool), String> {
+        self.frame_win(position).map_err(|_| "Video decode failed.".into())
+    }
+    fn frame_win(&mut self, position: f64) -> windows::core::Result<(Option<VideoFrame>, bool)> {
         let mut target = self.duration.map_or(position, |d| position.rem_euclid(d));
         if let Some(_duration) = self.duration {
             if self.last >= 0.0 && (target + 0.06 < self.last || target - self.last > 1.45) {
@@ -314,6 +336,8 @@ unsafe fn copy_rgb(from: *const u8, stride: i32, width: u32, pixels: &mut [u8]) 
         output.copy_from_slice(source);
     }
 }
+}
+use backend::{Api, Video};
 
 pub struct GifClip {
     frames: Vec<(f64, Arc<VideoFrame>)>,
@@ -435,13 +459,9 @@ pub fn is_animated_gif(path: &Path) -> Result<bool, String> {
 pub fn probe_video(path: &Path) -> Result<(), String> {
     let target = path.to_path_buf();
     thread::spawn(move || {
-        if wasapi::initialize_mta().is_err() {
-            return Err("Could not initialize Windows media playback.".to_owned());
-        }
-        let api =
-            Api::open().map_err(|_| "Windows Media Foundation is unavailable on this PC.".to_owned())?;
-        let mut video = Video::open(&api, &target)
-            .map_err(|_| "Could not open that video (unsupported format or missing codec).".to_owned())?;
+        Api::init_thread()?;
+        let api = Api::open()?;
+        let mut video = Video::open(&api, &target)?;
         match video.frame(0.0) {
             Ok((Some(_), _)) => Ok(()),
             _ => Err("Could not decode any video frames from that file.".to_owned()),
@@ -525,7 +545,7 @@ fn cached_canvas(directory: &Path, raw_url: &str) -> std::io::Result<PathBuf> {
 }
 
 fn worker(directory: PathBuf, shared: &(Mutex<State>, Condvar)) {
-    if wasapi::initialize_mta().is_err() {
+    if Api::init_thread().is_err() {
         return;
     }
     let (state, wake) = shared;
@@ -631,7 +651,7 @@ fn worker(directory: PathBuf, shared: &(Mutex<State>, Condvar)) {
 
 #[cfg(test)]
 pub(crate) fn test_frames() -> [Arc<VideoFrame>; 2] {
-    let _ = wasapi::initialize_mta();
+    let _ = Api::init_thread();
     let folder = std::env::temp_dir().join(format!(
         "ultratone-wallpaper-frames-{}",
         std::process::id()
@@ -654,7 +674,7 @@ mod tests {
 
     #[test]
     fn bundled_currents_clip_decodes_through_its_loop() {
-        let _ = wasapi::initialize_mta();
+        let _ = Api::init_thread();
         let folder =
             std::env::temp_dir().join(format!("ultratone-wallpaper-test-{}", std::process::id()));
         let path = cached_currents(&folder).unwrap();

@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
+    paint::TestSurface,
     playback::Artwork,
     timing::{sample_lyrics, Position},
 };
 use std::{path::PathBuf, sync::Arc};
-use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
 #[test]
 fn old_timeline_preferences_survive_and_removed_presets_open_record() {
@@ -21,33 +21,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
     const W: usize = 1280;
     const H: usize = 720;
     let outputs = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from);
-    let mut bits = std::ptr::null_mut();
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: W as i32,
-            biHeight: -(H as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let dc = unsafe { CreateCompatibleDC(None) };
-    let bitmap =
-        unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }.unwrap();
-    let old = unsafe { SelectObject(dc, bitmap.into()) };
-    let mut painter = Painter::for_dc(
-        dc,
-        &RECT {
-            left: 0,
-            top: 0,
-            right: W as i32,
-            bottom: H as i32,
-        },
-    )
-    .unwrap();
+    let mut surface = TestSurface::new(W, H);
     let track = Track {
         id: "sample".into(),
         row: Row {
@@ -97,13 +71,11 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         custom_image: None,
     };
     let mut capture = |frame: &Frame, template| {
-        painter.begin([0.022, 0.018, 0.035]);
-        draw(&mut painter, frame, template);
-        painter.end().unwrap();
-        unsafe {
-            let _ = GdiFlush();
-            std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4).to_vec()
-        }
+        let p = surface.painter();
+        p.begin([0.022, 0.018, 0.035]);
+        draw(p, frame, template);
+        p.end().unwrap();
+        surface.bgra()
     };
     for (index, &(template, name, _)) in TEMPLATES.iter().enumerate() {
         let mut previous = Vec::new();
@@ -1163,12 +1135,5 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         save_qa("timeline-bass-lit-edge.png", &tl_edge_bass);
         save_qa("constellation-no-lyrics.png", &inst_const_a);
         save_qa("record-pinned-queue.png", &rec_pinned_queue);
-    }
-
-    drop(painter);
-    unsafe {
-        SelectObject(dc, old);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
     }
 }
