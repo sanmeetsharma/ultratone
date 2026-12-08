@@ -550,29 +550,49 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         }
     }
 
-    // 3. Glowing playhead ring on active track position (Template 6 soft bloom)
+    // 3. Music-reactive glowing playhead circle visualizer (blooms and brightens with music)
     let cursor_fade = edge_alpha(cursor_sx);
     let onset = (1.0 - (cur_age / 0.45).clamp(0.0, 1.0)).powi(2);
     if cursor_fade > 0.01 {
-        let pulse = 1.0 - tl.progress * 0.22;
+        let bass = f.signal.bass.clamp(0.0, 1.0);
+        let treble = f.signal.treble.clamp(0.0, 1.0);
+        let activity = f.signal.activity.clamp(0.0, 1.0);
+        let energy = (0.58 * bass + 0.24 * activity + 0.18 * treble).clamp(0.0, 1.0);
+        let punch = energy.powf(0.82);
+        let pulse = 1.0 - tl.progress * 0.18;
+        let bloom_col = blend(cur.color, WHITE, 0.34 + 0.38 * treble);
+        let warm_col = blend(cur.color, WHITE, 0.65 + 0.28 * punch);
+        // Outer bass-reactive colored aura
         p.glow(
             cursor_sx,
             cursor_sy,
-            82.0 * s,
-            46.0 * s,
-            blend(cur.color, WHITE, 0.50),
-            (0.22 + 0.16 * onset) * cursor_fade,
+            (66.0 + 76.0 * bass + 12.0 * onset) * s,
+            (40.0 + 54.0 * bass + 8.0 * onset) * s,
+            bloom_col,
+            (0.14 + 0.44 * bass.powf(0.85) + 0.12 * onset) * cursor_fade,
         );
+        // Mid spectral glow synced with overall energy and treble clarity
         p.glow(
             cursor_sx,
             cursor_sy,
-            38.0 * s,
-            38.0 * s,
+            (36.0 + 40.0 * energy + 8.0 * onset) * s,
+            (32.0 + 36.0 * energy + 8.0 * onset) * s,
+            warm_col,
+            ((0.24 + 0.54 * punch + 0.14 * onset) * pulse * cursor_fade).clamp(0.0, 0.96),
+        );
+        // Bright inner corona around the circle edge
+        p.glow(
+            cursor_sx,
+            cursor_sy,
+            (19.0 + 18.0 * energy + 5.0 * onset) * s,
+            (19.0 + 18.0 * energy + 5.0 * onset) * s,
             WHITE,
-            (0.56 + 0.20 * onset) * pulse * cursor_fade,
+            ((0.36 + 0.58 * punch + 0.16 * onset) * pulse * cursor_fade).clamp(0.0, 1.0),
         );
-        p.circle(cursor_sx, cursor_sy, 7.2 * s, INK, 0.96 * cursor_fade);
-        p.ring(cursor_sx, cursor_sy, 7.2 * s, 2.7 * s, WHITE, cursor_fade);
+        let ring_r = (7.2 + 1.5 * bass) * s;
+        let ring_w = (2.6 + 0.7 * bass) * s;
+        p.circle(cursor_sx, cursor_sy, ring_r, INK, 0.96 * cursor_fade);
+        p.ring(cursor_sx, cursor_sy, ring_r, ring_w, WHITE, cursor_fade);
     }
 
     // 4. Crisp word labels aligned cleanly underneath each node

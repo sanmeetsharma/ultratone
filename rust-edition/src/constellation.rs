@@ -203,14 +203,16 @@ fn layout_sky<'a>(
             }
         }
         let side = best_side;
-        let next_start = sky.get(i + 1).map(|nxt| nxt.word.start);
+        let next_in_sky = sky.get(i + 1);
+        let next_start = next_in_sky.map(|nxt| nxt.word.start);
+        let is_sentence_end = next_in_sky.is_none_or(|nxt| nxt.line_idx != item.line_idx);
         let ended = if frozen || i + 1 < count {
             Some(
                 next_start
                     .unwrap_or(item.word.end + 0.35)
                     .min(item.word.end + 0.35),
             )
-        } else if now > item.word.end + 0.35 {
+        } else if !is_sentence_end && now > item.word.end + 0.35 {
             Some(item.word.end + 0.35)
         } else {
             None

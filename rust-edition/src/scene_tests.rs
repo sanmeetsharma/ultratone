@@ -501,7 +501,149 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             );
             save_bgra(&format!("{tag}-custom.png"), &custom);
         }
+
+        let gap_hold_lyrics = crate::timing::lrc_with_duration(
+            "[00:01.00]<00:01.00>Hold <00:01.60>light<00:02.00>\n[00:06.00]<00:06.00>Next<00:07.00>",
+            10.0,
+        );
+        let hold_frame = capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                time: 4.50,
+                motion: 4.50,
+                edge_phase: 0.16,
+                signal: Signal::default(),
+                lyrics: &gap_hold_lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        );
+        save_bgra("template-3-last-word-hold.png", &hold_frame);
+
+        let tl_quiet = capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                time: 11.6,
+                motion: 11.6,
+                signal: Signal::default(),
+                lyrics: &multi_line,
+                ..base
+            },
+            TIMELINE,
+        );
+        save_bgra("template-6-quiet-glow.png", &tl_quiet);
+        let tl_loud = capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                time: 11.6,
+                motion: 11.6,
+                signal: Signal {
+                    bass: 0.95,
+                    treble: 0.85,
+                    activity: 0.92,
+                    ..Signal::sample(11.6)
+                },
+                lyrics: &multi_line,
+                ..base
+            },
+            TIMELINE,
+        );
+        save_bgra("template-6-loud-glow.png", &tl_loud);
     }
+
+    let gap_hold_lyrics = crate::timing::lrc_with_duration(
+        "[00:01.00]<00:01.00>Hold <00:01.60>light<00:02.00>\n[00:06.00]<00:06.00>Next<00:07.00>",
+        10.0,
+    );
+    let [end_of_word, mid_gap_hold, next_sentence] = [2.15_f64, 4.50, 6.40].map(|t| {
+        capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                time: t,
+                motion: 4.50,
+                edge_phase: 0.16,
+                signal: Signal::default(),
+                lyrics: &gap_hold_lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        )
+    });
+    let lum_sum = |img: &[u8]| -> u64 {
+        (H / 4..H * 3 / 4)
+            .map(|y| {
+                let row = y * W * 4;
+                (0..W)
+                    .map(|x| {
+                        let i = row + x * 4;
+                        u64::from(img[i]) + u64::from(img[i + 1]) + u64::from(img[i + 2])
+                    })
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let word_lum = lum_sum(&end_of_word);
+    let hold_lum = lum_sum(&mid_gap_hold);
+    assert!(
+        hold_lum * 100 >= word_lum * 94,
+        "Constellation last word of sentence dimmed too early during gap (end={word_lum}, hold={hold_lum})"
+    );
+    let next_diff: usize = mid_gap_hold
+        .iter()
+        .zip(&next_sentence)
+        .filter(|(a, b)| a.abs_diff(**b) > 16)
+        .count();
+    assert!(
+        next_diff > 8_000,
+        "Constellation did not transition when the next sentence began ({next_diff} bytes changed)"
+    );
+
+    let tl_quiet = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 11.6,
+            motion: 11.6,
+            signal: Signal::default(),
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let tl_loud = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 11.6,
+            motion: 11.6,
+            signal: Signal {
+                bass: 0.95,
+                treble: 0.85,
+                activity: 0.92,
+                ..Signal::sample(11.6)
+            },
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let circle_zone_lum = |img: &[u8]| -> u64 {
+        (H * 38 / 100..H * 64 / 100)
+            .map(|y| {
+                let row = y * W * 4;
+                (W * 40 / 100..W * 60 / 100)
+                    .map(|x| {
+                        let i = row + x * 4;
+                        u64::from(img[i]) + u64::from(img[i + 1]) + u64::from(img[i + 2])
+                    })
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let quiet_lum = circle_zone_lum(&tl_quiet);
+    let loud_lum = circle_zone_lum(&tl_loud);
+    assert!(
+        loud_lum > quiet_lum + 80_000,
+        "Timeline playhead circle glow did not brighten strongly with music (quiet={quiet_lum}, loud={loud_lum})"
+    );
 
     for (style, name) in [(TIMELINE, "Timeline"), (CONSTELLATION, "Constellation")] {
         let slow_a = capture(
