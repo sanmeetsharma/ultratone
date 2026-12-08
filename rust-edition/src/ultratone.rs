@@ -666,7 +666,7 @@ impl App {
             self.disc_angle = (self.disc_angle + 0.34 * frame_dt)
                 .rem_euclid(std::f32::consts::TAU);
         }
-        let edge_speed = 0.042 + 0.22 * self.audio.bass.powi(2) + 0.05 * self.audio.activity;
+        let edge_speed = edge_arc_speed(&self.audio);
         self.edge_phase = (self.edge_phase + frame_dt * edge_speed).rem_euclid(1.0);
         self.last_frame = now;
         let time = self.track.as_ref().map_or(0.0, |track| {
@@ -1990,6 +1990,40 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn edge_arc_speed_is_calm_when_quiet_and_surges_with_music() {
+        let silent = edge_arc_speed(&Signal::default());
+        let quiet = edge_arc_speed(&Signal {
+            bass: 0.06,
+            treble: 0.12,
+            activity: 0.16,
+            ..Signal::default()
+        });
+        let medium = edge_arc_speed(&Signal {
+            bass: 0.45,
+            treble: 0.45,
+            activity: 0.55,
+            ..Signal::default()
+        });
+        let loud = edge_arc_speed(&Signal {
+            bass: 0.90,
+            treble: 0.80,
+            activity: 0.90,
+            ..Signal::default()
+        });
+        assert!(silent < 0.01 && quiet < 0.015, "quiet edge speed too fast: silent={silent}, quiet={quiet}");
+        assert!(medium > quiet * 5.0, "medium music should noticeably speed up edge glow: medium={medium}, quiet={quiet}");
+        assert!(loud > quiet * 18.0 && loud > 0.25, "loud music should surge edge glow dynamically: loud={loud}, quiet={quiet}");
+    }
+}
+
+fn edge_arc_speed(signal: &Signal) -> f32 {
+    let bass = signal.bass.clamp(0.0, 1.0);
+    let activity = signal.activity.clamp(0.0, 1.0);
+    let energy = (0.55 * bass + 0.35 * activity + 0.10 * signal.treble.clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+    0.006 + 0.24 * bass.powi(2) + 0.12 * energy.powi(2)
 }
 
 fn resolve_video_source(
