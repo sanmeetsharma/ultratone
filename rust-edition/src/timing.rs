@@ -82,6 +82,7 @@ impl Lyrics {
         let mut lines: Vec<TimelineLine<'_>> = self
             .lines
             .iter()
+            .filter(|line| !line.words.is_empty())
             .map(|line| TimelineLine {
                 line,
                 estimated: false,
@@ -246,6 +247,10 @@ impl Lyrics {
     }
 
     pub fn timeline_at(&self, seconds: f64) -> Option<Timeline<'_>> {
+        const CONTINUOUS_GAP_MAX: f64 = 5.5;
+        const FADE_HOLD_SECONDS: f64 = 1.2;
+        const FADE_OUT_SECONDS: f64 = 1.5;
+
         let lines = self.timeline_lines();
         if lines.is_empty() {
             return None;
@@ -259,40 +264,54 @@ impl Lyrics {
         let n = lines.partition_point(|entry| entry.line.words[0].start <= seconds);
         if n == 0 {
             let first_start = lines[0].line.words[0].start;
-            if first_start - seconds > 3.5 {
+            let lead = first_start - seconds;
+            if lead > 4.0 {
                 return None;
             }
             let estimated = lines[0].estimated;
+            let fade = smoothstep((4.0 - lead) / 1.0);
             return Some(Timeline {
                 lines,
                 active_line: 0,
                 active_word: 0,
                 progress: 0.0,
                 focus_line: 0.0,
+                fade,
                 estimated,
             });
         }
 
         let idx = n - 1;
         let line = lines[idx].line;
-        let line_end = line.words.last()?.end;
+        let line_end = line.words.last().map_or(line.words[0].start, |w| w.end.max(w.start));
         let next_start = lines.get(idx + 1).map(|next| next.line.words[0].start);
+        let long_gap_ahead = next_start.is_none_or(|next_at| next_at - line_end > CONTINUOUS_GAP_MAX);
 
-        if seconds > line_end + 1.8 {
-            if let Some(next_at) = next_start.filter(|next| *next - seconds <= 3.2) {
-                let focus_line = if next_at - seconds <= 0.16 {
-                    let t = smoothstep((seconds - (next_at - 0.16)) / 0.34);
-                    idx as f32 + t
-                } else {
-                    (idx + 1) as f32
-                };
+        if long_gap_ahead && seconds > line_end + FADE_HOLD_SECONDS {
+            let since_hold = seconds - (line_end + FADE_HOLD_SECONDS);
+            if since_hold < FADE_OUT_SECONDS {
+                let last_word = line.words.len().saturating_sub(1);
+                let estimated = lines[idx].estimated;
+                return Some(Timeline {
+                    lines,
+                    active_line: idx,
+                    active_word: last_word,
+                    progress: 0.0,
+                    focus_line: idx as f32,
+                    fade: 1.0 - smoothstep(since_hold / FADE_OUT_SECONDS),
+                    estimated,
+                });
+            }
+            if let Some(next_at) = next_start.filter(|next| *next - seconds <= 2.6) {
+                let lead = next_at - seconds;
                 let estimated = lines[idx + 1].estimated;
                 return Some(Timeline {
                     lines,
                     active_line: idx + 1,
                     active_word: 0,
                     progress: 0.0,
-                    focus_line,
+                    focus_line: (idx + 1) as f32,
+                    fade: smoothstep((2.6 - lead) / 0.9),
                     estimated,
                 });
             }
@@ -308,27 +327,37 @@ impl Lyrics {
             let span = (next_word.start - word.start).max(0.04);
             let raw = ((seconds - word.start) / span).clamp(0.0, 1.0);
             smoothstep((raw - 0.32) / 0.68)
-        } else if let Some(next_at) = next_start {
-            let span = (next_at - word.start).max(0.08);
-            let raw = ((seconds - word.start) / span).clamp(0.0, 1.0);
-            smoothstep((raw - 0.25) / 0.75)
+        } else if !long_gap_ahead {
+            if let Some(next_at) = next_start {
+                let span = (next_at - word.start).max(0.08);
+                let min_wait = word.start + (span * 0.25).min(0.55);
+                let move_start = min_wait.max(next_at - 1.65).min(next_at - 0.05);
+                let move_span = (next_at - move_start).max(0.05);
+                smoothstep((seconds - move_start) / move_span)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
 
         let mut focus_line = idx as f32;
         if idx > 0 {
+            let prev = lines[idx - 1].line;
+            let prev_end = prev.words.last().map_or(prev.words[0].start, |w| w.end.max(w.start));
             let entry_at = line.words[0].start;
-            let dt = seconds - (entry_at - 0.16);
-            if dt < 0.34 {
-                let entry_smooth = smoothstep(dt / 0.34);
-                focus_line -= 1.0 - entry_smooth;
+            if entry_at - prev_end <= CONTINUOUS_GAP_MAX {
+                let dt = seconds - (entry_at - 0.20);
+                if dt < 0.40 {
+                    focus_line -= 1.0 - smoothstep(dt / 0.40);
+                }
             }
         }
-        if let Some(next_at) = next_start {
-            if seconds >= next_at - 0.16 {
-                let exit_smooth = smoothstep((seconds - (next_at - 0.16)) / 0.34);
-                focus_line += exit_smooth;
+        if !long_gap_ahead {
+            if let Some(next_at) = next_start {
+                if seconds >= next_at - 0.20 {
+                    focus_line += smoothstep((seconds - (next_at - 0.20)) / 0.40);
+                }
             }
         }
 
@@ -339,6 +368,7 @@ impl Lyrics {
             active_word,
             progress,
             focus_line,
+            fade: 1.0,
             estimated,
         })
     }
@@ -364,6 +394,7 @@ pub struct Timeline<'a> {
     pub active_word: usize,
     pub progress: f32,
     pub focus_line: f32,
+    pub fade: f32,
     pub estimated: bool,
 }
 
@@ -1043,6 +1074,74 @@ mod tests {
         assert_eq!(est.active_line, 1);
         assert_eq!(est.active_word, 1);
         assert!(est.estimated);
+    }
+
+    #[test]
+    fn timeline_handles_medium_and_long_gaps_without_jumping() {
+        let lyrics = lrc_with_duration(
+            concat!(
+                "[00:05.00]<00:05.00>Gone <00:05.80>too <00:06.20>far<00:06.60>\n",
+                "[00:09.80]<00:09.80>Stop <00:10.50>thinking<00:11.60>\n",
+                "[00:22.00]<00:22.00>New <00:22.60>person<00:23.50>",
+            ),
+            26.0,
+        );
+
+        let mut prev_focus: Option<f32> = None;
+        let mut prev_fade: f32 = 0.0;
+        let mut prev_bridge_progress: Option<f32> = None;
+        let mut saw_long_silence = false;
+        for step in 0..=1250 {
+            let t = step as f64 * 0.02;
+            let state = lyrics.timeline_at(t);
+            if t >= 6.2 && t <= 10.2 {
+                let tl = state
+                    .as_ref()
+                    .expect("medium 3.2s gap must remain continuously visible");
+                assert_eq!(tl.fade, 1.0, "medium gap must not fade out at t={t:.2}");
+            }
+            if t >= 6.2 && t < 9.8 {
+                let tl = state.as_ref().unwrap();
+                assert_eq!(tl.active_line, 0, "must stay on active line 0 across 3.2s gap at t={t:.2}");
+                if let Some(pp) = prev_bridge_progress {
+                    assert!(
+                        tl.progress >= pp - 1e-4,
+                        "bridge progress moved backwards at t={t:.2}: {pp} -> {}",
+                        tl.progress
+                    );
+                }
+                prev_bridge_progress = Some(tl.progress);
+            }
+            if t > 14.5 && t < 19.2 {
+                assert!(state.is_none(), "long instrumental break should clear cleanly at t={t:.2}");
+                saw_long_silence = true;
+            }
+            if let Some(tl) = &state {
+                assert!((0.0..=1.0).contains(&tl.fade), "fade out of range at t={t:.2}");
+                if let Some(pf) = prev_focus {
+                    assert!(
+                        tl.focus_line >= pf - 1e-4 && (tl.focus_line - pf).abs() < 0.12,
+                        "focus_line jumped/reverted at t={t:.2}: {pf} -> {}",
+                        tl.focus_line
+                    );
+                }
+                assert!(
+                    (tl.fade - prev_fade).abs() < 0.06,
+                    "fade jumped abruptly at t={t:.2}: {prev_fade} -> {}",
+                    tl.fade
+                );
+                prev_focus = Some(tl.focus_line);
+                prev_fade = tl.fade;
+            } else {
+                assert!(
+                    prev_fade < 0.06,
+                    "timeline disappeared abruptly before fading to zero at t={t:.2} (prev_fade={prev_fade})"
+                );
+                prev_focus = None;
+                prev_fade = 0.0;
+            }
+        }
+        assert!(saw_long_silence);
     }
 
     #[test]

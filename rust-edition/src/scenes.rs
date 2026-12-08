@@ -402,7 +402,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         let left = (x / (w * 0.095)).clamp(0.0, 1.0);
         let right = ((w - x) / (w * 0.095)).clamp(0.0, 1.0);
         let m = left.min(right);
-        m * m * (3.0 - 2.0 * m)
+        m * m * (3.0 - 2.0 * m) * tl.fade
     };
 
     let cursor_sx = sx(cursor_wx);
@@ -415,8 +415,8 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         x: sx(cur.x),
         y: cur.y + 18.0 * s,
         radius: (132.0 * s).max(cur.width * 0.78 + 56.0 * s),
-        clarity: 0.90,
-        ripple: (1.0 - cur_age / 0.65).clamp(0.0, 1.0),
+        clarity: 0.90 * tl.fade,
+        ripple: (1.0 - cur_age / 0.65).clamp(0.0, 1.0) * tl.fade,
         tint: cur.color,
     });
     if let Some(prev) = act_idx.checked_sub(1).and_then(|i| nodes.get(i)) {
@@ -426,7 +426,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
                 x: sx(prev.x),
                 y: prev.y + 18.0 * s,
                 radius: (108.0 * s).max(prev.width * 0.65 + 42.0 * s),
-                clarity: 0.72 * (1.0 - prev_age / 0.95).clamp(0.0, 1.0),
+                clarity: 0.72 * (1.0 - prev_age / 0.95).clamp(0.0, 1.0) * tl.fade,
                 ripple: 0.0,
                 tint: prev.color,
             });
@@ -611,7 +611,7 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                     f.width * 0.5,
                     f.height * 0.21,
                     WHITE,
-                    0.72 * f.overlay_opacity,
+                    0.72 * f.overlay_opacity * tl.fade,
                 );
             }
         } else if let Some(text) = f.lyrics.line_at(f.time) {
