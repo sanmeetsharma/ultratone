@@ -300,6 +300,123 @@ impl Painter {
         }
     }
 
+    unsafe fn gradient_brush(
+        &self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        c0: Color,
+        a0: f32,
+        c1: Color,
+        a1: f32,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(c0, a0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(c1, a1),
+            },
+        ];
+        let collection = self
+            .target
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: point(p0.0, p0.1),
+            endPoint: point(p1.0, p1.1),
+        };
+        self.target
+            .CreateLinearGradientBrush(&props, None, &collection)
+            .ok()
+    }
+
+    pub fn gradient_line(
+        &self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        width: f32,
+        c0: Color,
+        a0: f32,
+        c1: Color,
+        a1: f32,
+    ) {
+        if a0 <= 0.001 && a1 <= 0.001 {
+            return;
+        }
+        unsafe {
+            if c0 == c1 && (a0 - a1).abs() < 0.01 {
+                self.brush.SetColor(&rgba(c0, a0));
+                self.target.DrawLine(
+                    point(p0.0, p0.1),
+                    point(p1.0, p1.1),
+                    &self.brush,
+                    width,
+                    self.rounded_stroke.as_ref(),
+                );
+            } else if let Some(brush) = self.gradient_brush(p0, p1, c0, a0, c1, a1) {
+                self.target.DrawLine(
+                    point(p0.0, p0.1),
+                    point(p1.0, p1.1),
+                    &brush,
+                    width,
+                    self.rounded_stroke.as_ref(),
+                );
+            }
+        }
+    }
+
+    pub fn bezier(
+        &self,
+        p0: (f32, f32),
+        c1_pt: (f32, f32),
+        c2_pt: (f32, f32),
+        p1: (f32, f32),
+        width: f32,
+        c0: Color,
+        a0: f32,
+        c1: Color,
+        a1: f32,
+    ) {
+        if a0 <= 0.001 && a1 <= 0.001 {
+            return;
+        }
+        unsafe {
+            let Ok(factory) = self.target.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            sink.BeginFigure(point(p0.0, p0.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: point(c1_pt.0, c1_pt.1),
+                point2: point(c2_pt.0, c2_pt.1),
+                point3: point(p1.0, p1.1),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_err() {
+                return;
+            }
+            if c0 == c1 && (a0 - a1).abs() < 0.01 {
+                self.brush.SetColor(&rgba(c0, a0));
+                self.target.DrawGeometry(
+                    &path,
+                    &self.brush,
+                    width,
+                    self.rounded_stroke.as_ref(),
+                );
+            } else if let Some(brush) = self.gradient_brush(p0, p1, c0, a0, c1, a1) {
+                self.target
+                    .DrawGeometry(&path, &brush, width, self.rounded_stroke.as_ref());
+            }
+        }
+    }
+
     pub fn spectrum(
         &self,
         x: f32,

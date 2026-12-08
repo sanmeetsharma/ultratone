@@ -115,6 +115,136 @@ impl Lyrics {
             (seconds - line.words[i].end < 0.32).then_some((line, i, 1.0))
         })
     }
+
+    pub fn timeline_at(&self, seconds: f64) -> Option<Timeline<'_>> {
+        let mut lines: Vec<TimelineLine<'_>> = self
+            .lines
+            .iter()
+            .map(|line| TimelineLine {
+                line,
+                estimated: false,
+            })
+            .chain(
+                self.cues
+                    .iter()
+                    .filter(|line| !line.words.is_empty())
+                    .map(|line| TimelineLine {
+                        line,
+                        estimated: true,
+                    }),
+            )
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        lines.sort_by(|a, b| a.line.words[0].start.total_cmp(&b.line.words[0].start));
+
+        let smoothstep = |t: f64| {
+            let x = t.clamp(0.0, 1.0) as f32;
+            x * x * (3.0 - 2.0 * x)
+        };
+
+        let n = lines.partition_point(|entry| entry.line.words[0].start <= seconds);
+        if n == 0 {
+            let first_start = lines[0].line.words[0].start;
+            if first_start - seconds > 3.5 {
+                return None;
+            }
+            let estimated = lines[0].estimated;
+            return Some(Timeline {
+                lines,
+                active_line: 0,
+                active_word: 0,
+                progress: 0.0,
+                focus_line: 0.0,
+                estimated,
+            });
+        }
+
+        let idx = n - 1;
+        let line = lines[idx].line;
+        let line_end = line.words.last()?.end;
+        let next_start = lines.get(idx + 1).map(|next| next.line.words[0].start);
+
+        if seconds > line_end + 1.8 {
+            if let Some(next_at) = next_start.filter(|next| *next - seconds <= 3.2) {
+                let focus_line = if next_at - seconds <= 0.16 {
+                    let t = smoothstep((seconds - (next_at - 0.16)) / 0.34);
+                    idx as f32 + t
+                } else {
+                    (idx + 1) as f32
+                };
+                let estimated = lines[idx + 1].estimated;
+                return Some(Timeline {
+                    lines,
+                    active_line: idx + 1,
+                    active_word: 0,
+                    progress: 0.0,
+                    focus_line,
+                    estimated,
+                });
+            }
+            return None;
+        }
+
+        let active_word = line
+            .words
+            .partition_point(|word| word.start <= seconds)
+            .saturating_sub(1);
+        let word = &line.words[active_word];
+        let progress = if let Some(next_word) = line.words.get(active_word + 1) {
+            let span = (next_word.start - word.start).max(0.04);
+            let raw = ((seconds - word.start) / span).clamp(0.0, 1.0) as f32;
+            raw.powf(1.45)
+        } else if let Some(next_at) = next_start {
+            let span = (next_at - word.start).max(0.08);
+            let raw = ((seconds - word.start) / span).clamp(0.0, 1.0);
+            smoothstep((raw - 0.22) / 0.78)
+        } else {
+            0.0
+        };
+
+        let mut focus_line = idx as f32;
+        if idx > 0 {
+            let entry_at = line.words[0].start;
+            let dt = seconds - (entry_at - 0.16);
+            if dt < 0.34 {
+                let entry_smooth = smoothstep(dt / 0.34);
+                focus_line -= 1.0 - entry_smooth;
+            }
+        }
+        if let Some(next_at) = next_start {
+            if seconds >= next_at - 0.16 {
+                let exit_smooth = smoothstep((seconds - (next_at - 0.16)) / 0.34);
+                focus_line += exit_smooth;
+            }
+        }
+
+        let estimated = lines[idx].estimated;
+        Some(Timeline {
+            lines,
+            active_line: idx,
+            active_word,
+            progress,
+            focus_line,
+            estimated,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TimelineLine<'a> {
+    pub line: &'a Line,
+    pub estimated: bool,
+}
+
+pub struct Timeline<'a> {
+    pub lines: Vec<TimelineLine<'a>>,
+    pub active_line: usize,
+    pub active_word: usize,
+    pub progress: f32,
+    pub focus_line: f32,
+    pub estimated: bool,
 }
 
 fn ms_to_seconds(value: &serde_yaml_ng::Value) -> Option<f64> {
@@ -660,5 +790,32 @@ mod tests {
         assert_eq!(lyrics.active(2.2).unwrap().1, 2);
         assert_eq!(lyrics.active(11.6).unwrap().1, 1);
         assert_eq!(lyrics.active(12.2).unwrap().1, 2);
+    }
+
+    #[test]
+    fn timeline_merges_word_sync_and_cues_with_continuous_focus() {
+        let raw = concat!(
+            "[00:02.00]Opening <00:02.50>line\n",
+            "[00:04.00]Next estimated line\n",
+            "[00:08.00]",
+        );
+        let lyrics = lrc_with_duration(raw, 10.0);
+        // Word-timed line active
+        let a = lyrics.timeline_at(2.1).unwrap();
+        assert_eq!(a.lines.len(), 2);
+        assert_eq!(a.active_line, 0);
+        assert_eq!(a.active_word, 0);
+        assert!(!a.estimated);
+
+        // Near cross-line transition, focus_line glides continuously without jump
+        let before = lyrics.timeline_at(3.99).unwrap().focus_line;
+        let after = lyrics.timeline_at(4.01).unwrap().focus_line;
+        assert!((after - before).abs() < 0.12, "before={before} after={after}");
+
+        // Second line comes from estimated LRCLIB cues and advances word-by-word
+        let est = lyrics.timeline_at(5.5).unwrap();
+        assert_eq!(est.active_line, 1);
+        assert_eq!(est.active_word, 1);
+        assert!(est.estimated);
     }
 }

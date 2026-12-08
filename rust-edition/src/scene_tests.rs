@@ -310,6 +310,33 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         est_partial > 500 && est_partial < est_full,
         "Estimated word timing notice did not fade with overlay_opacity (partial={est_partial}, full={est_full})"
     );
+    let timeline_lrc_a = capture(
+        &Frame {
+            time: 12.2,
+            motion: 12.2,
+            lyrics: &line_lyrics,
+            ..base
+        },
+        TIMELINE,
+    );
+    let timeline_lrc_b = capture(
+        &Frame {
+            time: 13.8,
+            motion: 13.8,
+            lyrics: &line_lyrics,
+            ..base
+        },
+        TIMELINE,
+    );
+    let timeline_lrc_diff = timeline_lrc_a
+        .iter()
+        .zip(&timeline_lrc_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(
+        timeline_lrc_diff > 4_000,
+        "Timeline did not animate LRCLIB estimated word timing ({timeline_lrc_diff} bytes changed)"
+    );
     if let Some(folder) = &outputs {
         std::fs::create_dir_all(folder).unwrap();
         let rgb: Vec<u8> = video_two
