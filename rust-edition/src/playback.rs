@@ -47,6 +47,7 @@ pub struct Track {
     pub position: Position,
     pub spotify: bool,
     pub art: Option<Arc<Artwork>>,
+    pub canvas_url: Option<String>,
 }
 
 pub struct Artwork {
@@ -327,6 +328,7 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
                                 position: Position::default(),
                                 spotify: Source::Spotify.matches(&source_id),
                                 art: None,
+                                canvas_url: None,
                             });
                         }
                         if let Some(current) = &mut track {
@@ -903,7 +905,7 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
     thread::spawn(move || {
         let agent = crate::http_agent();
         let mut spicy = crate::spicy::Provider::from_env();
-        let mut lyricsplus = crate::lyricsplus::Provider::new();
+        let mut constelyric = crate::lyric_sources::Provider::new();
         let mut cache: VecDeque<(String, f64, Arc<Lyrics>, Instant)> = VecDeque::new();
         loop {
             let next = latest.lock().unwrap().take();
@@ -936,7 +938,7 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
                     if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
                         && !track.row.artist.is_empty()
                     {
-                        if let Some(plus) = lyricsplus.lyrics(&agent, &track) {
+                        if let Some(plus) = constelyric.lyrics(&agent, &track) {
                             if !plus.lines.is_empty() || found.is_none() {
                                 found = Some(plus);
                             }
@@ -1002,6 +1004,7 @@ mod tests {
             position: Position::default(),
             spotify: false,
             art: None,
+            canvas_url: None,
         };
         let rows = json!([
             {"id":1,"trackName":"Lovers Rock","artistName":"TV Girl","albumName":"Live","duration":245,"hasWordSync":true},
@@ -1036,6 +1039,7 @@ mod tests {
             position: Position::default(),
             spotify: true,
             art: None,
+            canvas_url: None,
         };
         let rows = json!([
             {"id":18980223,"trackName":"One More Hour","artistName":"Tame Impala","albumName":"The Slow Rush","duration":428.1,"hasWordSync":false},
@@ -1060,6 +1064,7 @@ mod tests {
             position: Position::default(),
             spotify: true,
             art: None,
+            canvas_url: None,
         };
         let drac_rows = json!([
             {"id":41094600,"trackName":"Dracula (with JENNIE)","artistName":"Tame Impala","albumName":"Garde la pêche !","duration":209.0,"hasWordSync":true},
@@ -1136,6 +1141,7 @@ mod tests {
                 position: Position::default(),
                 spotify: true,
                 art: None,
+                canvas_url: None,
             };
             let lyrics =
                 online_lyrics(&agent, &track).unwrap_or_else(|err| panic!("{title}: {err:?}"));

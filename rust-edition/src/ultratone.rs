@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod constellation;
+mod lyric_sources;
 mod lyricsplus;
 mod paint;
 mod playback;
@@ -341,6 +343,13 @@ impl App {
     }
 
     fn video_source(&self) -> wallpaper_video::VideoSource {
+        let wants_canvas = self.settings.template != 0
+            || self.settings.wallpaper == Wallpaper::LiquidGlass;
+        if wants_canvas {
+            if let Some(url) = self.track.as_ref().and_then(|t| t.canvas_url.as_ref()) {
+                return wallpaper_video::VideoSource::Canvas(url.clone());
+            }
+        }
         if self.settings.template != 0 {
             return wallpaper_video::VideoSource::None;
         }
@@ -354,7 +363,7 @@ impl App {
                 }
                 _ => wallpaper_video::VideoSource::None,
             },
-            Wallpaper::SlowRush => wallpaper_video::VideoSource::None,
+            Wallpaper::SlowRush | Wallpaper::LiquidGlass => wallpaper_video::VideoSource::None,
         }
     }
 
@@ -551,6 +560,7 @@ impl App {
                 position: self.sample_clock,
                 spotify: false,
                 art: self.sample_art.clone(),
+                canvas_url: None,
             });
             let time = self.sample_clock.at(now).rem_euclid(16.0);
             self.audio = if self.sample_clock.playing {
@@ -1036,12 +1046,12 @@ fn draw_settings(
         1.0,
     );
     for (i, &(template, title, desc)) in TEMPLATES.iter().enumerate() {
-        let bounds = rect(x + i as f32 * 478.0 * s, top + 136.0 * s, 464.0 * s, 66.0 * s);
+        let bounds = rect(x + i as f32 * 319.0 * s, top + 136.0 * s, 305.0 * s, 66.0 * s);
         option_card(p, bounds, i, title, desc, s, settings.template == template);
         hits.push((bounds, Action::Template(template)));
     }
     p.text(
-        "RECORD WALLPAPER",
+        "BACKDROP / WALLPAPER",
         Font::Mono,
         15.0 * s,
         x,
@@ -1050,7 +1060,7 @@ fn draw_settings(
         1.0,
     );
     for (i, wallpaper) in Wallpaper::PRESETS.into_iter().enumerate() {
-        let bounds = rect(x + i as f32 * 478.0 * s, top + 253.0 * s, 464.0 * s, 58.0 * s);
+        let bounds = rect(x + i as f32 * 319.0 * s, top + 253.0 * s, 305.0 * s, 58.0 * s);
         option_card(
             p,
             bounds,
@@ -1073,7 +1083,7 @@ fn draw_settings(
     option_card(
         p,
         custom_bounds,
-        2,
+        3,
         Wallpaper::Custom.label(),
         &custom_desc,
         s,
@@ -1754,6 +1764,9 @@ mod tests {
         assert!(hits
             .iter()
             .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::Currents))));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::LiquidGlass))));
         assert!(hits
             .iter()
             .any(|(_, action)| matches!(action, Action::Wallpaper(Wallpaper::Custom))));

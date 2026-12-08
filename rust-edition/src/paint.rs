@@ -123,10 +123,12 @@ pub struct Painter {
     currents_poster: Option<ID2D1Bitmap>,
     video_wallpaper: Option<(u32, u32, ID2D1Bitmap)>,
     video_source: Option<Arc<VideoFrame>>,
+    video_blur: Option<(Arc<VideoFrame>, ID2D1Bitmap)>,
     custom_image: Option<(Arc<RgbaImage>, ID2D1Bitmap)>,
     brand: Option<ID2D1Bitmap>,
     thumbnails: Vec<(Arc<RgbaImage>, ID2D1Bitmap)>,
     glows: HashMap<[u8; 3], ID2D1RadialGradientBrush>,
+    star_shape: Option<ID2D1PathGeometry>,
     formats: HashMap<Font, IDWriteTextFormat>,
     labels: HashMap<(Font, String), Label>,
     outlines: HashMap<(Font, String), ID2D1PathGeometry>,
@@ -218,11 +220,13 @@ impl Painter {
                 currents_poster: None,
                 video_wallpaper: None,
                 video_source: None,
+                video_blur: None,
                 custom_image: None,
                 brand: None,
                 thumbnails: Vec::new(),
                 target,
                 glows: HashMap::new(),
+                star_shape: None,
                 formats: HashMap::new(),
                 labels: HashMap::new(),
                 outlines: HashMap::new(),
@@ -272,6 +276,60 @@ impl Painter {
         draw(self);
         unsafe {
             self.target.PopLayer();
+        }
+    }
+
+    pub fn radial_mask(
+        &mut self,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        peak_alpha: f32,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        let opacity = peak_alpha.clamp(0.0, 1.0);
+        if opacity <= 0.01 || rx <= 1.0 || ry <= 1.0 {
+            return;
+        }
+        unsafe {
+            let stops = [(0.0, 1.0), (0.36, 0.88), (0.74, 0.32), (1.0, 0.0)].map(|(pos, a)| {
+                D2D1_GRADIENT_STOP {
+                    position: pos,
+                    color: rgba(WHITE, a),
+                }
+            });
+            let Ok(collection) = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: point(x, y),
+                gradientOriginOffset: point(0.0, 0.0),
+                radiusX: rx,
+                radiusY: ry,
+            };
+            let Ok(radial) = self.target.CreateRadialGradientBrush(&props, None, &collection) else {
+                return;
+            };
+            let Ok(mask_brush) = radial.cast::<ID2D1Brush>() else {
+                return;
+            };
+            let layer = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect(x - rx - 4.0, y - ry - 4.0, rx * 2.0 + 8.0, ry * 2.0 + 8.0),
+                maskTransform: identity(),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush)),
+                ..Default::default()
+            };
+            self.target.PushLayer(&layer, None::<&ID2D1Layer>);
+            draw(self);
+            self.target.PopLayer();
+            let _ = std::mem::ManuallyDrop::into_inner(std::ptr::read(&layer.opacityBrush));
         }
     }
 
@@ -493,7 +551,7 @@ impl Painter {
         }
     }
 
-    fn draw_video_frame(&mut self, area: Rect, frame: &Arc<VideoFrame>) -> Result<()> {
+    fn sync_video_bitmap(&mut self, frame: &Arc<VideoFrame>) -> Result<()> {
         let stale = self
             .video_wallpaper
             .as_ref()
@@ -536,6 +594,11 @@ impl Painter {
             }
             self.video_source = Some(frame.clone());
         }
+        Ok(())
+    }
+
+    fn draw_video_frame(&mut self, area: Rect, frame: &Arc<VideoFrame>) -> Result<()> {
+        self.sync_video_bitmap(frame)?;
         if let Some((_, _, bitmap)) = &self.video_wallpaper {
             self.draw_cover(bitmap, area, 1.0);
         }
@@ -595,8 +658,15 @@ impl Painter {
             return Ok(());
         }
 
+        if kind == Wallpaper::LiquidGlass {
+            self.wallpaper = None;
+            self.custom_image = None;
+            return Err(E_FAIL.into());
+        }
+
         self.video_wallpaper = None;
         self.video_source = None;
+        self.video_blur = None;
         self.custom_image = None;
         if self.wallpaper.is_none() {
             let flow = SandFlow::load();
@@ -704,6 +774,52 @@ impl Painter {
             self.target.FillEllipse(&ellipse, &self.brush);
         }
     }
+    pub fn star(&mut self, x: f32, y: f32, r: f32, color: Color, alpha: f32) {
+        if alpha <= 0.002 || r <= 0.1 {
+            return;
+        }
+        unsafe {
+            if self.star_shape.is_none() {
+                if let Ok(factory) = self.target.GetFactory() {
+                    if let Ok(path) = factory.CreatePathGeometry() {
+                        if let Ok(sink) = path.Open() {
+                            sink.BeginFigure(point(0.0, -1.0), D2D1_FIGURE_BEGIN_FILLED);
+                            for target in [
+                                point(1.0, 0.0),
+                                point(0.0, 1.0),
+                                point(-1.0, 0.0),
+                                point(0.0, -1.0),
+                            ] {
+                                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                    point1: point(0.0, 0.0),
+                                    point2: target,
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.star_shape = Some(path);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(shape) = &self.star_shape else {
+                self.circle(x, y, r * 0.45, color, alpha);
+                return;
+            };
+            self.brush.SetColor(&rgba(color, alpha));
+            self.target.SetTransform(&Matrix3x2 {
+                M11: r,
+                M22: r,
+                M31: x,
+                M32: y,
+                ..identity()
+            });
+            self.target.FillGeometry(shape, &self.brush, None);
+            self.target.SetTransform(&identity());
+        }
+    }
+
     pub fn ring(&self, x: f32, y: f32, r: f32, width: f32, color: Color, alpha: f32) {
         let ellipse = D2D1_ELLIPSE {
             point: point(x, y),
@@ -1049,27 +1165,92 @@ impl Painter {
     }
 
     pub fn image(&mut self, art: Art, area: Rect, opacity: f32) {
+        self.image_transformed(art, area, opacity, 0.0, 0.0, 1.0);
+    }
+
+    pub fn image_transformed(
+        &mut self,
+        art: Art,
+        area: Rect,
+        opacity: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+    ) {
         let bitmap = match art {
             Art::Still => self.cover.as_ref(),
             Art::Blur => self.blur.as_ref(),
         };
         if let Some(bitmap) = bitmap {
-            self.draw_cover(bitmap, area, opacity);
+            self.draw_cover_zoomed(bitmap, area, opacity, pan_x, pan_y, zoom);
         }
     }
 
+    pub fn video_still(
+        &mut self,
+        frame: &Arc<VideoFrame>,
+        area: Rect,
+        opacity: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+    ) -> Result<()> {
+        self.sync_video_bitmap(frame)?;
+        if let Some((_, _, bitmap)) = &self.video_wallpaper {
+            self.draw_cover_zoomed(bitmap, area, opacity, pan_x, pan_y, zoom);
+        }
+        Ok(())
+    }
+
+    pub fn video_blur(
+        &mut self,
+        frame: &Arc<VideoFrame>,
+        area: Rect,
+        opacity: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+    ) -> Result<()> {
+        let cached = self
+            .video_blur
+            .as_ref()
+            .is_some_and(|(prev, _)| Arc::ptr_eq(prev, frame));
+        if !cached {
+            let blurred = blur_video_frame(frame);
+            let bitmap = self.bitmap(&blurred)?;
+            self.video_blur = Some((frame.clone(), bitmap));
+        }
+        if let Some((_, bitmap)) = &self.video_blur {
+            self.draw_cover_zoomed(bitmap, area, opacity, pan_x, pan_y, zoom);
+        }
+        Ok(())
+    }
+
     fn draw_cover(&self, bitmap: &ID2D1Bitmap, area: Rect, opacity: f32) {
+        self.draw_cover_zoomed(bitmap, area, opacity, 0.0, 0.0, 1.0);
+    }
+
+    fn draw_cover_zoomed(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        area: Rect,
+        opacity: f32,
+        pan_x: f32,
+        pan_y: f32,
+        zoom: f32,
+    ) {
         unsafe {
             let size = bitmap.GetSize();
             let width = area.right - area.left;
             let height = area.bottom - area.top;
-            let scale = (width / size.width).max(height / size.height);
-            let cropped = rect(
-                (size.width - width / scale) * 0.5,
-                (size.height - height / scale) * 0.5,
-                width / scale,
-                height / scale,
-            );
+            let scale = (width / size.width).max(height / size.height) * zoom.max(1.0);
+            let crop_w = width / scale;
+            let crop_h = height / scale;
+            let max_dx = (size.width - crop_w).max(0.0);
+            let max_dy = (size.height - crop_h).max(0.0);
+            let left = (max_dx * 0.5 + pan_x * max_dx * 0.5).clamp(0.0, max_dx);
+            let top = (max_dy * 0.5 + pan_y * max_dy * 0.5).clamp(0.0, max_dy);
+            let cropped = rect(left, top, crop_w, crop_h);
             self.target.DrawBitmap(
                 bitmap,
                 Some(&area),
@@ -1106,4 +1287,23 @@ impl Painter {
             );
         }
     }
+}
+
+fn blur_video_frame(frame: &VideoFrame) -> RgbaImage {
+    let fw = frame.width.max(1);
+    let fh = frame.height.max(1);
+    let max_dim = fw.max(fh);
+    let tw = ((fw as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fw);
+    let th = ((fh as f32 * 192.0 / max_dim as f32).round() as u32).clamp(8, fh);
+    let small = RgbaImage::from_fn(tw, th, |x, y| {
+        let sx = (x * fw / tw).min(fw - 1);
+        let sy = (y * fh / th).min(fh - 1);
+        let idx = ((sy * fw + sx) as usize) * 4;
+        if let Some(px) = frame.pixels.get(idx..idx + 3) {
+            image::Rgba([px[2], px[1], px[0], 255])
+        } else {
+            image::Rgba([16, 14, 24, 255])
+        }
+    });
+    image::imageops::blur(&small, 9.0)
 }

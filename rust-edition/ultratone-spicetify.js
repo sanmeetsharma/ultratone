@@ -14,6 +14,12 @@
         return null;
     }
 
+    function canvasUrl(metadata) {
+        const value = metadata["canvas.url"];
+        if (typeof value !== "string") return null;
+        return /^https:\/\/canvaz\.scdn\.co\/[^\s"'<>]+$/i.test(value) ? value.slice(0, 512) : null;
+    }
+
     function entry(item, small = false) {
         const uri = item?.uri;
         const metadata = item?.metadata || {};
@@ -28,7 +34,8 @@
             title: title.slice(0, 250),
             artist: [...new Set(artists)].join(", ").slice(0, 250),
             album: (metadata.album_title || "").slice(0, 250),
-            art: artwork(metadata, small)
+            art: artwork(metadata, small),
+            canvas: small ? null : canvasUrl(metadata)
         };
     }
 

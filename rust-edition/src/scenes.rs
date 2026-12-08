@@ -13,19 +13,33 @@ use std::sync::Arc;
 #[path = "scene_tests.rs"]
 mod tests;
 
+pub const RECORD: usize = 0;
 pub const TIMELINE: usize = 5;
-pub const TEMPLATES: [(usize, &str, &str); 2] = [
-    (0, "Record", "Spinning cover, spectrum and queue"),
-    (TIMELINE, "Timeline", "Words along a moving time axis"),
+pub const CONSTELLATION: usize = 6;
+pub const TEMPLATES: [(usize, &str, &str); 3] = [
+    (RECORD, "Record", "Cover, spectrum & queue"),
+    (TIMELINE, "Timeline", "Moving time-axis word sync"),
+    (CONSTELLATION, "Constellation", "Words bloom into stars"),
 ];
 
 pub fn saved_template(value: usize) -> usize {
-    // Keep the original Timeline identifier so existing profiles open the same scene.
-    if value == TIMELINE {
-        TIMELINE
-    } else {
-        0
+    // Keep saved scene identifiers stable across releases.
+    match value {
+        TIMELINE => TIMELINE,
+        CONSTELLATION => CONSTELLATION,
+        _ => RECORD,
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct ClaritySplash {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub age: f32,
+    pub clarity: f32,
+    pub ripple: f32,
+    pub tint: Color,
 }
 
 pub struct Frame<'a> {
@@ -92,39 +106,126 @@ fn bands(p: &mut Painter, f: &Frame, color: Color, strength: f32) {
     }
 }
 
-fn timeline_backdrop(p: &mut Painter, f: &Frame, color: Color) {
-    let (w, h) = (f.width, f.height);
+pub fn liquid_glass_backdrop(
+    p: &mut Painter,
+    f: &Frame,
+    color: Color,
+    splashes: &[ClaritySplash],
+) {
+    let (w, h, s) = (f.width, f.height, f.scale());
+    let full = rect(0.0, 0.0, w, h);
     let t = f.motion;
-    let offset = (t * 0.16).sin();
-    p.image(
-        Art::Blur,
-        rect(
-            -w * 0.05 + w * 0.022 * offset,
-            -h * 0.05 + (t * 0.10).cos() * h * 0.020,
-            w * 1.10,
-            h * 1.10,
-        ),
-        0.96,
-    );
-    p.fill(rect(0.0, 0.0, w, h), [0.018, 0.014, 0.032], 0.42);
+    let pan_x = (t * 0.19).sin() * 0.72 + (t * 0.07).cos() * 0.28;
+    let pan_y = (t * 0.14).cos() * 0.72 + (t * 0.05).sin() * 0.28;
+    let zoom = 1.12 + 0.03 * (t * 0.22).sin() + f.signal.bass * 0.035;
+
+    // 1. Dynamic frosted cover base (Spotify Canvas video if live, else dynamic album cover).
+    if let Some(frame) = f.wallpaper_frame {
+        let _ = p.video_blur(frame, full, 0.96, pan_x, pan_y, zoom);
+        let _ = p.video_blur(frame, full, 0.28, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.16);
+    } else if p.has_art() {
+        p.image_transformed(Art::Blur, full, 0.96, pan_x, pan_y, zoom);
+        p.image_transformed(Art::Blur, full, 0.30, -pan_x * 0.72, -pan_y * 0.68, zoom + 0.18);
+    } else {
+        let mist = blend(color, [0.46, 0.68, 1.0], 0.45);
+        p.glow(
+            w * (0.35 + pan_x * 0.16),
+            h * (0.36 + pan_y * 0.12),
+            w * 0.52,
+            h * 0.48,
+            color,
+            0.34,
+        );
+        p.glow(
+            w * (0.68 - pan_x * 0.15),
+            h * (0.64 - pan_y * 0.12),
+            w * 0.56,
+            h * 0.52,
+            mist,
+            0.28,
+        );
+    }
+
+    // 2. Frosted liquid glass depth tint & specular drift highlights.
+    p.fill(full, [0.018, 0.014, 0.032], 0.44);
     p.glow(
-        w * (0.28 + offset * 0.15),
-        h * 0.16,
+        w * (0.28 + pan_x * 0.14),
+        h * (0.18 + pan_y * 0.08),
         w * 0.45,
-        h * 0.46,
+        h * 0.44,
         WHITE,
-        0.09,
+        0.095,
     );
     p.glow(
-        w * (0.68 - offset * 0.16),
-        h * 0.80,
+        w * (0.68 - pan_x * 0.15),
+        h * (0.78 - pan_y * 0.08),
         w * 0.52,
         h * 0.42,
         color,
-        0.14,
+        0.16 + f.signal.bass * 0.07,
     );
-    p.glow(w * 0.50, h * 0.50, w * 0.48, h * 0.50, INK, 0.42);
-    bands(p, f, color, 0.18);
+
+    // 3. Clarity droplets + fluid splash ripples wherever popped words appear.
+    let has_media = f.wallpaper_frame.is_some() || p.has_art();
+    for splash in splashes.iter().take(5) {
+        let rx = splash.radius * 1.12;
+        let ry = splash.radius * 0.92;
+        if has_media && splash.clarity > 0.02 {
+            let lens_zoom = zoom + 0.075;
+            p.radial_mask(splash.x, splash.y, rx, ry, splash.clarity, |p| {
+                if let Some(frame) = f.wallpaper_frame {
+                    let _ = p.video_still(frame, full, 0.98, pan_x, pan_y, lens_zoom);
+                } else {
+                    p.image_transformed(Art::Still, full, 0.98, pan_x, pan_y, lens_zoom);
+                }
+                p.fill(full, [0.015, 0.012, 0.028], 0.16);
+            });
+        }
+        let tint_rim = blend(splash.tint, WHITE, 0.64);
+        if splash.clarity > 0.05 {
+            p.glow(
+                splash.x,
+                splash.y,
+                rx * 0.85,
+                ry * 0.82,
+                tint_rim,
+                0.13 * splash.clarity,
+            );
+            p.glow(
+                splash.x - rx * 0.22,
+                splash.y - ry * 0.24,
+                rx * 0.52,
+                ry * 0.42,
+                WHITE,
+                0.09 * splash.clarity,
+            );
+        }
+        if splash.ripple > 0.02 {
+            let life = (splash.age / 0.82).clamp(0.0, 1.0);
+            let expand = 1.0 - (1.0 - life).powi(3);
+            let ring_r = rx * (0.28 + 0.90 * expand);
+            let wave = splash.ripple * splash.ripple;
+            p.ring(
+                splash.x,
+                splash.y,
+                ring_r,
+                (3.0 * s * splash.ripple).max(0.9),
+                tint_rim,
+                0.34 * wave,
+            );
+            p.ring(
+                splash.x,
+                splash.y,
+                ring_r * 0.62,
+                (1.4 * s).max(0.7),
+                WHITE,
+                0.22 * wave,
+            );
+        }
+    }
+
+    p.glow(w * 0.50, h * 0.50, w * 0.48, h * 0.48, INK, 0.24);
+    bands(p, f, color, 0.14);
 }
 
 fn fit(p: &mut Painter, text: &str, font: Font, size: f32, max: f32) -> f32 {
@@ -183,6 +284,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         line_idx: usize,
         word_idx: usize,
         text: &'a str,
+        start: f64,
         x: f32,
         y: f32,
         width: f32,
@@ -220,6 +322,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
                 line_idx: li,
                 word_idx: wi,
                 text: &word.text,
+                start: word.start,
                 x: world_x,
                 y: line_y,
                 width: word_width,
@@ -234,6 +337,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         .iter()
         .position(|n| n.line_idx == tl.active_line && n.word_idx == tl.active_word)
     else {
+        liquid_glass_backdrop(p, f, color, &[]);
         return;
     };
 
@@ -277,6 +381,34 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
 
     let cursor_sx = sx(cursor_wx);
     let cursor_sy = cursor_wy;
+
+    let mut splashes = Vec::with_capacity(2);
+    let cur = &nodes[act_idx];
+    let cur_age = (f.time - cur.start).max(0.0) as f32;
+    splashes.push(ClaritySplash {
+        x: sx(cur.x),
+        y: cur.y + 18.0 * s,
+        radius: (132.0 * s).max(cur.width * 0.78 + 56.0 * s),
+        age: cur_age,
+        clarity: 0.90,
+        ripple: (1.0 - cur_age / 0.78).clamp(0.0, 1.0),
+        tint: cur.color,
+    });
+    if let Some(prev) = act_idx.checked_sub(1).and_then(|i| nodes.get(i)) {
+        let prev_age = (f.time - prev.start).max(0.0) as f32;
+        if prev_age < 1.10 {
+            splashes.push(ClaritySplash {
+                x: sx(prev.x),
+                y: prev.y + 18.0 * s,
+                radius: (108.0 * s).max(prev.width * 0.65 + 42.0 * s),
+                age: prev_age,
+                clarity: 0.74 * (1.0 - prev_age / 1.10).clamp(0.0, 1.0),
+                ripple: 0.0,
+                tint: prev.color,
+            });
+        }
+    }
+    liquid_glass_backdrop(p, f, color, &splashes);
 
     // 1. Track segments (unlit gradient ahead of playhead, luminous white behind)
     for idx in 0..nodes.len().saturating_sub(1) {
@@ -414,7 +546,6 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
         .unwrap_or([0.63, 0.72, 0.94]);
     p.prepare_art(f.track.and_then(|track| track.art.as_ref()));
     if index == TIMELINE {
-        timeline_backdrop(p, f, color);
         if let Some(tl) = f.lyrics.timeline_at(f.time) {
             timeline(p, f, &tl, color);
             if tl.estimated && f.overlay_opacity > 0.0 {
@@ -429,6 +560,21 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                 );
             }
         } else if let Some(text) = f.lyrics.line_at(f.time) {
+            let s = f.scale();
+            liquid_glass_backdrop(
+                p,
+                f,
+                color,
+                &[ClaritySplash {
+                    x: f.width * 0.5,
+                    y: f.height * 0.5,
+                    radius: 170.0 * s,
+                    age: 0.15,
+                    clarity: 0.85,
+                    ripple: 0.0,
+                    tint: color,
+                }],
+            );
             let size = fit(p, text, Font::Bold, 43. * f.scale(), f.width * 0.80);
             p.center(
                 text,
@@ -439,7 +585,11 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                 WHITE,
                 1.,
             );
+        } else {
+            liquid_glass_backdrop(p, f, color, &[]);
         }
+    } else if index == CONSTELLATION {
+        crate::constellation::draw(p, f, color);
     } else {
         crate::record::backdrop(p, f, color);
         crate::record::draw(p, f, color);

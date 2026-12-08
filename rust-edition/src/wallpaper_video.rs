@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     mem::ManuallyDrop,
@@ -7,6 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use url::Url;
 use windows::{
     core::{s, w, Interface, GUID, HRESULT, PCWSTR},
     Win32::{
@@ -393,6 +395,7 @@ pub enum VideoSource {
     None,
     Currents,
     Custom(PathBuf),
+    Canvas(String),
 }
 
 #[derive(Default)]
@@ -459,6 +462,68 @@ fn cached_currents(directory: &Path) -> std::io::Result<PathBuf> {
     Ok(file)
 }
 
+fn cached_canvas(directory: &Path, raw_url: &str) -> std::io::Result<PathBuf> {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid canvas url",
+        ));
+    };
+    if parsed.scheme() != "https" || parsed.host_str() != Some("canvaz.scdn.co") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "untrusted canvas host",
+        ));
+    }
+    fs::create_dir_all(directory)?;
+    let name = format!("canvas-{:x}.mp4", Sha256::digest(raw_url.as_bytes()));
+    let file = directory.join(&name);
+    if fs::metadata(&file).is_ok_and(|m| m.len() > 256) {
+        return Ok(file);
+    }
+    let agent = crate::http_agent_with_timeout(12);
+    let mut reply = agent
+        .get(raw_url)
+        .call()
+        .map_err(|_| std::io::Error::other("canvas fetch failed"))?;
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(24 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| std::io::Error::other("canvas body read failed"))?;
+    if bytes.len() <= 256 {
+        return Err(std::io::Error::other("empty canvas"));
+    }
+    let temp = file.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, &bytes)?;
+    fs::rename(&temp, &file)?;
+
+    // Keep cached Spotify Canvas clips bounded.
+    if let Ok(entries) = fs::read_dir(directory) {
+        let mut items: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let n = p.file_name()?.to_str()?;
+                if n.starts_with("canvas-") && p.extension().is_some_and(|x| x == "mp4") {
+                    let mod_at = e.metadata().ok()?.modified().ok()?;
+                    Some((mod_at, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if items.len() > 12 {
+            items.sort_by_key(|(at, _)| *at);
+            for (_, old) in items.iter().take(items.len() - 12) {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
+    Ok(file)
+}
+
 fn worker(directory: PathBuf, shared: &(Mutex<State>, Condvar)) {
     if wasapi::initialize_mta().is_err() {
         return;
@@ -482,6 +547,10 @@ fn worker(directory: PathBuf, shared: &(Mutex<State>, Condvar)) {
                 Err(_) => continue,
             },
             VideoSource::Custom(path) => path,
+            VideoSource::Canvas(url) => match cached_canvas(&directory, &url) {
+                Ok(path) => path,
+                Err(_) => continue,
+            },
         };
 
         if path

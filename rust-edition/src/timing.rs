@@ -64,6 +64,42 @@ impl Lyrics {
         lyrics
     }
 
+    pub(crate) fn with_word_lines(
+        lines: Vec<Line>,
+        cues: Vec<(f64, f64, String)>,
+        duration: f64,
+        credits: Vec<Credit>,
+    ) -> Self {
+        let mut lyrics = Self::new(lines);
+        if !cues.is_empty() {
+            lyrics.set_raw_cues(cues, duration);
+        }
+        lyrics.credits = credits;
+        lyrics
+    }
+
+    pub(crate) fn timeline_lines(&self) -> Vec<TimelineLine<'_>> {
+        let mut lines: Vec<TimelineLine<'_>> = self
+            .lines
+            .iter()
+            .map(|line| TimelineLine {
+                line,
+                estimated: false,
+            })
+            .chain(
+                self.cues
+                    .iter()
+                    .filter(|line| !line.words.is_empty())
+                    .map(|line| TimelineLine {
+                        line,
+                        estimated: true,
+                    }),
+            )
+            .collect();
+        lines.sort_by(|a, b| a.line.words[0].start.total_cmp(&b.line.words[0].start));
+        lines
+    }
+
     pub fn has_lines(&self) -> bool {
         !self.lines.is_empty() || !self.cues.is_empty()
     }
@@ -132,27 +168,10 @@ impl Lyrics {
     }
 
     pub fn timeline_at(&self, seconds: f64) -> Option<Timeline<'_>> {
-        let mut lines: Vec<TimelineLine<'_>> = self
-            .lines
-            .iter()
-            .map(|line| TimelineLine {
-                line,
-                estimated: false,
-            })
-            .chain(
-                self.cues
-                    .iter()
-                    .filter(|line| !line.words.is_empty())
-                    .map(|line| TimelineLine {
-                        line,
-                        estimated: true,
-                    }),
-            )
-            .collect();
+        let lines = self.timeline_lines();
         if lines.is_empty() {
             return None;
         }
-        lines.sort_by(|a, b| a.line.words[0].start.total_cmp(&b.line.words[0].start));
 
         let smoothstep = |t: f64| {
             let x = t.clamp(0.0, 1.0) as f32;
@@ -268,6 +287,87 @@ fn ms_to_seconds(value: &serde_yaml_ng::Value) -> Option<f64> {
         .or_else(|| value.as_u64().map(|v| v as f64))
         .or_else(|| value.as_i64().map(|v| v as f64))?;
     (ms.is_finite() && ms >= 0.0).then_some(ms / 1000.0)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    let o = c as u32;
+    (0x3040..=0x30FF).contains(&o) || (0x3400..=0x9FFF).contains(&o)
+}
+
+/// Group timed syllables into whole words following Constelyric's whitespace rules,
+/// plus pairing CJK syllables that have no separating whitespace.
+pub(crate) fn group_syllables(sylls: Vec<(String, f64, f64)>) -> Vec<Word> {
+    let mut cleaned: Vec<(String, f64, f64)> = sylls
+        .into_iter()
+        .filter(|(txt, t0, _)| !txt.is_empty() && t0.is_finite() && *t0 >= 0.0)
+        .map(|(txt, t0, t1)| {
+            let safe_end = if t1.is_finite() { t1 } else { t0 };
+            (txt, t0, safe_end.max(t0 + 0.05))
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    cleaned.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut cs: Option<f64> = None;
+    let mut ce = 0.0_f64;
+
+    for i in 0..cleaned.len() {
+        let (ref txt, t0, t1) = cleaned[i];
+        if cs.is_none() {
+            cs = Some(t0);
+        }
+        cur.push_str(txt);
+        ce = ce.max(t1).max(t0 + 0.05);
+        let nxt = cleaned.get(i + 1).map(|n| n.0.as_str());
+        let ends_space = txt.chars().last().is_some_and(char::is_whitespace);
+        let next_starts_space = nxt.is_none_or(|s| s.chars().next().is_some_and(char::is_whitespace));
+        if ends_space || next_starts_space {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                let start = cs.unwrap_or(t0);
+                words.push(Word {
+                    text: trimmed.to_owned(),
+                    start,
+                    end: ce.max(start + 0.05),
+                });
+            }
+            cur.clear();
+            cs = None;
+            ce = 0.0;
+        }
+    }
+
+    if words.len() == 1
+        && cleaned.len() > 2
+        && !cleaned
+            .iter()
+            .any(|(s, _, _)| s.chars().any(char::is_whitespace))
+        && cleaned
+            .iter()
+            .any(|(s, _, _)| s.chars().any(is_cjk_char))
+    {
+        words.clear();
+        for chunk in cleaned.chunks(2) {
+            let text: String = chunk.iter().map(|c| c.0.as_str()).collect();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let start = chunk[0].1;
+            let end = chunk.last().map_or(start, |c| c.2).max(start + 0.05);
+            words.push(Word {
+                text: trimmed.to_owned(),
+                start,
+                end,
+            });
+        }
+    }
+
+    words
 }
 
 fn finish(text: String, mut words: Vec<(String, f64, Option<f64>)>, end: Option<f64>) -> Line {
@@ -581,8 +681,7 @@ pub fn ttml(raw: &str) -> Lyrics {
         .filter(|node| node.tag_name().name() == "p")
         .take(1600)
     {
-        let mut label = String::new();
-        let mut words = Vec::new();
+        let mut sylls = Vec::new();
         for node in line
             .descendants()
             .filter(|node| node.tag_name().name() == "span")
@@ -609,17 +708,32 @@ pub fn ttml(raw: &str) -> Lyrics {
             {
                 continue;
             }
-            let text: String = node
+            let mut text: String = node
                 .descendants()
                 .filter(|child| child.is_text())
                 .filter_map(|child| child.text())
                 .collect();
-            if !text.trim().is_empty() {
-                label.push_str(text.trim());
-                label.push(' ');
-                words.push((text, start, stop));
+            if text.trim().is_empty() {
+                continue;
             }
+            if !text.ends_with(char::is_whitespace)
+                && node.next_sibling().is_some_and(|sib| {
+                    sib.is_text()
+                        && sib.text().is_some_and(|t| {
+                            !t.is_empty() && t.chars().all(char::is_whitespace)
+                        })
+                })
+            {
+                text.push(' ');
+            }
+            sylls.push((text, start, stop.unwrap_or(start)));
         }
+        let words = group_syllables(sylls);
+        let label = words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let start = line.attribute("begin").and_then(ttml_time);
         let end = line
             .attribute("end")
@@ -636,7 +750,9 @@ pub fn ttml(raw: &str) -> Lyrics {
             };
             cues.push((start, end.unwrap_or(0.), cue.trim().to_owned()));
         }
-        lines.push(finish(label.trim().into(), words, end));
+        if !words.is_empty() {
+            lines.push(Line { text: label, words });
+        }
     }
     let mut lyrics = Lyrics::new(lines);
     lyrics.cues = finish_cues(cues, 0.);
@@ -782,6 +898,15 @@ mod tests {
         assert!(lyrics.active(3.41).is_none());
         assert_eq!(lyrics.estimated_at(11.5).unwrap().1, 1);
         assert!(lyrics.estimated_at(16.0).is_none());
+
+        let grouped = ttml(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="10.0s" end="12.5s"><span begin="10.0s" end="10.5s">Hel</span><span begin="10.5s" end="11.0s">lo</span> <span begin="11.0s" end="12.0s">world</span><span ttm:role="x-bg" begin="11.5s" end="12.4s"><span begin="11.5s" end="12.4s">(oh)</span></span></p>
+            </div></body></tt>"#,
+        );
+        assert_eq!(grouped.lines[0].text, "Hello world");
+        assert_eq!(grouped.lines[0].words.len(), 2);
+        assert!((grouped.lines[0].words[0].end - 11.0).abs() < 0.001);
     }
 
     #[test]

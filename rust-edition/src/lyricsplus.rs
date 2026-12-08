@@ -1,14 +1,16 @@
 use crate::{
     playback::{artist_match, primary_artist, strip_feature_tags, title_match, Track},
-    timing::{Credit, Line, Lyrics, Word},
+    timing::{group_syllables, Credit, Line, Lyrics},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use url::Url;
 
-const DEFAULT_BASES: [&str; 2] = [
+const DEFAULT_BASES: [&str; 4] = [
     "https://lyricsplus.binimum.org",
+    "https://lyricsplus.prjktla.workers.dev",
     "https://lyricsplus-seven.vercel.app",
+    "https://lyrics-plus-backend.vercel.app",
 ];
 const SOURCES: &str = "apple,lyricsplus,musixmatch,spotify";
 
@@ -248,13 +250,13 @@ pub(crate) fn parse_response(value: &Value, track: &Track) -> Option<Lyrics> {
     }
 
     if !word_lines.is_empty() {
-        let mut lyrics = Lyrics::new(word_lines);
-        if !line_cues.is_empty() {
-            let cue_dur = metadata_duration(meta).unwrap_or(track.duration);
-            lyrics.set_raw_cues(line_cues, cue_dur);
-        }
-        lyrics.credits = credits;
-        return Some(lyrics);
+        let cue_dur = metadata_duration(meta).unwrap_or(track.duration);
+        return Some(Lyrics::with_word_lines(
+            word_lines,
+            line_cues,
+            cue_dur,
+            credits,
+        ));
     }
 
     if !line_cues.is_empty() {
@@ -266,37 +268,10 @@ pub(crate) fn parse_response(value: &Value, track: &Track) -> Option<Lyrics> {
 }
 
 fn merge_syllables(syls: &[Value]) -> Line {
-    let mut words = Vec::new();
-    let mut buf = String::new();
-    let mut word_start = 0.0_f64;
-    let mut word_end = 0.0_f64;
-
-    let flush =
-        |words: &mut Vec<Word>, buf: &mut String, start: &mut f64, end: &mut f64, next: Option<f64>| {
-            let text = buf.trim().to_owned();
-            buf.clear();
-            if text.is_empty() {
-                *start = 0.0;
-                *end = 0.0;
-                return;
-            }
-            let resolved_end = if *end > *start {
-                *end
-            } else {
-                next.filter(|t| *t > *start).unwrap_or(*start + 0.35)
-            };
-            words.push(Word {
-                text,
-                start: *start,
-                end: resolved_end,
-            });
-            *start = 0.0;
-            *end = 0.0;
-        };
-
     let items: Vec<(String, f64, f64)> = syls
         .iter()
         .take(720)
+        .filter(|item| item["isBackground"].as_bool() != Some(true))
         .filter_map(|item| {
             let text = item["text"].as_str()?.to_owned();
             let start_ms = item["time"]
@@ -316,30 +291,7 @@ fn merge_syllables(syls: &[Value]) -> Line {
             ))
         })
         .collect();
-
-    for (idx, (segment, start, end)) in items.iter().enumerate() {
-        let next_start = items.get(idx + 1).map(|next| next.1);
-        if segment.trim().is_empty() {
-            flush(&mut words, &mut buf, &mut word_start, &mut word_end, next_start);
-            continue;
-        }
-        if !buf.is_empty() && segment.starts_with(char::is_whitespace) {
-            flush(&mut words, &mut buf, &mut word_start, &mut word_end, Some(*start));
-        }
-        if buf.is_empty() {
-            word_start = *start;
-            word_end = *end;
-        } else {
-            word_end = word_end.max(*end);
-        }
-        buf.push_str(segment.trim_start());
-        if segment.ends_with(char::is_whitespace) || idx + 1 == items.len() {
-            flush(&mut words, &mut buf, &mut word_start, &mut word_end, next_start);
-        }
-    }
-    flush(&mut words, &mut buf, &mut word_start, &mut word_end, None);
-
-    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let words = group_syllables(items);
     let text = words
         .iter()
         .map(|w| w.text.as_str())
@@ -366,6 +318,7 @@ mod tests {
             position: Position::default(),
             spotify: true,
             art: None,
+            canvas_url: None,
         }
     }
 

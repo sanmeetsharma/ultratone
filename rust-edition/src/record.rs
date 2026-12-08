@@ -17,9 +17,27 @@ fn bass_bump(bass: f32) -> f32 {
 }
 
 pub fn backdrop(p: &mut Painter, f: &Frame, color: Color) {
-    let (w, h) = (f.width, f.height);
+    let (w, h, s) = (f.width, f.height, f.scale());
     let area = rect(0., 0., w, h);
-    if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame, f.custom_image)
+    if f.wallpaper == crate::wallpaper::Wallpaper::LiquidGlass {
+        let splashes = f
+            .lyrics
+            .display(f.time)
+            .or_else(|| f.lyrics.estimated_at(f.time))
+            .map_or(Vec::new(), |(line, word_idx, _phase)| {
+                let age = (f.time - line.words[word_idx].start).max(0.0) as f32;
+                vec![crate::scenes::ClaritySplash {
+                    x: w * 0.199,
+                    y: h * 0.30,
+                    radius: 175.0 * s,
+                    age,
+                    clarity: 0.84,
+                    ripple: (1.0 - age / 0.78).clamp(0.0, 1.0),
+                    tint: color,
+                }]
+            });
+        crate::scenes::liquid_glass_backdrop(p, f, color, &splashes);
+    } else if p.wallpaper(area, f.motion, f.wallpaper, f.wallpaper_frame, f.custom_image)
         .is_ok()
     {
         p.fill(area, DARK, 0.23);

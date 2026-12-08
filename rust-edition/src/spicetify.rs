@@ -31,6 +31,7 @@ struct Entry {
     #[serde(default)]
     album: String,
     art: Option<String>,
+    canvas: Option<String>,
 }
 
 impl Entry {
@@ -54,6 +55,14 @@ impl Entry {
         let value = self.art.as_deref()?;
         let image = value.strip_prefix("https://i.scdn.co/image/")?;
         (image.len() == 40 && image.bytes().all(|c| c.is_ascii_hexdigit())).then_some(value)
+    }
+
+    fn canvas(&self) -> Option<&str> {
+        let value = self.canvas.as_deref()?;
+        let ok = value.starts_with("https://canvaz.scdn.co/")
+            && value.len() <= 512
+            && !value.chars().any(char::is_whitespace);
+        ok.then_some(value)
     }
 }
 
@@ -136,6 +145,7 @@ impl Bridge {
             },
             spotify: true,
             art,
+            canvas_url: entry.canvas().map(str::to_owned),
         })
     }
 

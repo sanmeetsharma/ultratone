@@ -7,24 +7,27 @@ pub enum Wallpaper {
     #[default]
     SlowRush,
     Currents,
+    LiquidGlass,
     Custom,
 }
 
 impl Wallpaper {
-    pub const PRESETS: [Self; 2] = [Self::SlowRush, Self::Currents];
+    pub const PRESETS: [Self; 3] = [Self::SlowRush, Self::Currents, Self::LiquidGlass];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SlowRush => "The Slow Rush",
             Self::Currents => "Currents",
+            Self::LiquidGlass => "Liquid Glass",
             Self::Custom => "Custom",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::SlowRush => "Animated sand flow and pulsing light",
-            Self::Currents => "Looping chrome sphere and wave field",
+            Self::SlowRush => "Animated sand & pulsing light",
+            Self::Currents => "Looping chrome & waves",
+            Self::LiquidGlass => "Live cover with liquid glass",
             Self::Custom => "Choose a picture or looping video",
         }
     }

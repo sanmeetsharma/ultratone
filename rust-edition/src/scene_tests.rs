@@ -9,10 +9,11 @@ use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
 #[test]
 fn old_timeline_preferences_survive_and_removed_presets_open_record() {
     assert_eq!(saved_template(5), TIMELINE);
-    for obsolete in [0, 1, 2, 3, 4, 6, usize::MAX] {
+    assert_eq!(saved_template(6), CONSTELLATION);
+    for obsolete in [0, 1, 2, 3, 4, 7, usize::MAX] {
         assert_eq!(saved_template(obsolete), 0);
     }
-    assert_eq!(TEMPLATES.map(|(id, _, _)| id), [0, TIMELINE]);
+    assert_eq!(TEMPLATES.map(|(id, _, _)| id), [0, TIMELINE, CONSTELLATION]);
 }
 
 #[test]
@@ -63,6 +64,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         art: Some(Arc::new(
             Artwork::decode(include_bytes!("../assets/still-current.webp")).unwrap(),
         )),
+        canvas_url: None,
     };
     let lyrics = sample_lyrics();
     let line_lyrics = crate::timing::lrc("[00:12.00]When the morning finds the shore\n[00:16.00]");
@@ -387,7 +389,91 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         };
         save_bgra("template-1-currents.png", &video_two);
         save_bgra("template-6-preview.png", &t6_a);
+
+        let record_liquid = capture(
+            &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
+                lyrics: &lyrics,
+                time: 8.85,
+                motion: 8.85,
+                disc_angle: 8.85 * 0.34,
+                signal: Signal::sample(8.85),
+                ..base
+            },
+            RECORD,
+        );
+        save_bgra("template-1-liquid.png", &record_liquid);
+
+        let constellation_frame = capture(
+            &Frame {
+                time: 10.75,
+                motion: 10.75,
+                signal: Signal::sample(10.75),
+                lyrics: &lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        );
+        save_bgra("template-3-constellation.png", &constellation_frame);
     }
+
+    let constellation_a = capture(
+        &Frame {
+            time: 10.75,
+            motion: 10.75,
+            lyrics: &multi_line,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let constellation_b = capture(
+        &Frame {
+            time: 12.10,
+            motion: 12.10,
+            lyrics: &multi_line,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let constellation_diff = constellation_a
+        .iter()
+        .zip(&constellation_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(
+        constellation_diff > 4_000,
+        "Constellation did not animate across words ({constellation_diff} bytes changed)"
+    );
+
+    let liquid_a = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 8.85,
+            motion: 1.0,
+            lyrics: &lyrics,
+            ..base
+        },
+        RECORD,
+    );
+    let liquid_b = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 8.85,
+            motion: 5.5,
+            lyrics: &lyrics,
+            ..base
+        },
+        RECORD,
+    );
+    let liquid_diff = liquid_a
+        .iter()
+        .zip(&liquid_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+    assert!(
+        liquid_diff > 4_000,
+        "Liquid Glass wallpaper did not animate ({liquid_diff} bytes changed)"
+    );
 
     drop(painter);
     unsafe {
