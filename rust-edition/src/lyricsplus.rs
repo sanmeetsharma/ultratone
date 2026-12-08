@@ -3,7 +3,14 @@ use crate::{
     timing::{group_syllables, Credit, Line, Lyrics},
 };
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use url::Url;
 
 const DEFAULT_BASES: [&str; 4] = [
@@ -16,11 +23,12 @@ const SOURCES: &str = "apple,lyricsplus,musixmatch,spotify";
 
 struct Endpoint {
     base: String,
-    retry_at: Option<Instant>,
+    retry_at: Mutex<Option<Instant>>,
 }
 
+#[derive(Clone)]
 pub struct Provider {
-    endpoints: Vec<Endpoint>,
+    endpoints: Arc<Vec<Endpoint>>,
 }
 
 impl Provider {
@@ -42,81 +50,128 @@ impl Provider {
             }
         }
         Self {
-            endpoints: bases
-                .into_iter()
-                .map(|base| Endpoint {
-                    base,
-                    retry_at: None,
-                })
-                .collect(),
+            endpoints: Arc::new(
+                bases
+                    .into_iter()
+                    .map(|base| Endpoint {
+                        base,
+                        retry_at: Mutex::new(None),
+                    })
+                    .collect(),
+            ),
         }
     }
 
+    #[cfg(test)]
     pub fn lyrics(&mut self, agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
+        self.lyrics_fast(agent, track, &AtomicBool::new(false))
+    }
+
+    pub fn lyrics_fast(
+        &self,
+        agent: &ureq::Agent,
+        track: &Track,
+        stop: &AtomicBool,
+    ) -> Option<Lyrics> {
         let core_title = strip_feature_tags(&track.row.title);
         let prim_artist = primary_artist(&track.row.artist);
-        let mut queries = vec![(track.row.title.as_str(), track.row.artist.as_str())];
+        let mut queries = Vec::with_capacity(2);
         if !core_title.is_empty()
             && !prim_artist.is_empty()
             && (core_title != track.row.title || prim_artist != track.row.artist)
         {
-            queries.push((core_title, prim_artist));
+            queries.push((core_title.to_owned(), prim_artist.to_owned()));
+        }
+        if !queries
+            .iter()
+            .any(|(t, a)| t == &track.row.title && a == &track.row.artist)
+        {
+            queries.push((track.row.title.clone(), track.row.artist.clone()));
         }
 
         let mut line_fallback = None;
         for (title, artist) in queries {
-            if title.trim().is_empty() || artist.trim().is_empty() {
-                continue;
+            if stop.load(Ordering::Relaxed)
+                || title.trim().is_empty()
+                || artist.trim().is_empty()
+            {
+                break;
             }
+            let (tx, rx) = mpsc::channel();
+            let mut active = 0_usize;
             for i in 0..self.endpoints.len() {
                 if self.endpoints[i]
                     .retry_at
+                    .lock()
+                    .unwrap()
                     .is_some_and(|at| Instant::now() < at)
                 {
                     continue;
                 }
-                let Some(url) = build_url(&self.endpoints[i].base, title, artist, track) else {
+                let Some(url) = build_url(&self.endpoints[i].base, &title, &artist, track) else {
                     continue;
                 };
-                match agent
-                    .get(url.as_str())
-                    .header(
-                        "User-Agent",
-                        concat!(
-                            "Ultratone/",
-                            env!("CARGO_PKG_VERSION"),
-                            " (word-synced visualizer)"
-                        ),
-                    )
-                    .call()
-                {
-                    Ok(mut response) => {
-                        let Ok(value) = response
+                active += 1;
+                let tx = tx.clone();
+                let agent = agent.clone();
+                let endpoints = self.endpoints.clone();
+                let track = track.clone();
+                thread::spawn(move || {
+                    let result = agent
+                        .get(url.as_str())
+                        .header(
+                            "User-Agent",
+                            concat!(
+                                "Ultratone/",
+                                env!("CARGO_PKG_VERSION"),
+                                " (word-synced visualizer)"
+                            ),
+                        )
+                        .call();
+                    let found = match result {
+                        Ok(mut response) => response
                             .body_mut()
                             .with_config()
                             .limit(1_500_000)
                             .read_json::<Value>()
-                        else {
-                            continue;
-                        };
-                        if let Some(parsed) = parse_response(&value, track) {
-                            if !parsed.lines.is_empty() {
-                                return Some(parsed);
-                            }
-                            if parsed.has_lines() && line_fallback.is_none() {
-                                line_fallback = Some(parsed);
-                            }
+                            .ok()
+                            .and_then(|value| parse_response(&value, &track)),
+                        Err(ureq::Error::StatusCode(404)) => None,
+                        Err(ureq::Error::StatusCode(429 | 500..=599)) => {
+                            *endpoints[i].retry_at.lock().unwrap() =
+                                Some(Instant::now() + Duration::from_secs(45));
+                            None
+                        }
+                        Err(_) => {
+                            *endpoints[i].retry_at.lock().unwrap() =
+                                Some(Instant::now() + Duration::from_secs(20));
+                            None
+                        }
+                    };
+                    let _ = tx.send(found);
+                });
+            }
+            drop(tx);
+            for _ in 0..active {
+                if stop.load(Ordering::Relaxed) {
+                    return line_fallback;
+                }
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Some(parsed)) => {
+                        if !parsed.lines.is_empty() {
+                            return Some(parsed);
+                        }
+                        if parsed.has_lines() && line_fallback.is_none() {
+                            line_fallback = Some(parsed);
                         }
                     }
-                    Err(ureq::Error::StatusCode(404)) => {}
-                    Err(ureq::Error::StatusCode(429 | 500..=599)) => {
-                        self.endpoints[i].retry_at =
-                            Some(Instant::now() + Duration::from_secs(45));
+                    Ok(None) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if stop.load(Ordering::Relaxed) {
+                            return line_fallback;
+                        }
                     }
-                    Err(_) => {
-                        self.endpoints[i].retry_at =
-                            Some(Instant::now() + Duration::from_secs(20));
-                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         }

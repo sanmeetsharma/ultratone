@@ -87,6 +87,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         queue_note: "",
         recently_played: false,
         overlay_opacity: 0.0,
+        always_show_queue: false,
         loading: false,
         offline: false,
         thumbnails: &[],
@@ -170,7 +171,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             )
         });
         let center_x = ((if template == 0 { 0.23 } else { 0.5 }) * W as f32) as usize;
-        let center_y = ((if template == 0 { 0.32 } else { 0.52 }) * H as f32) as usize;
+        let center_y = ((if template == 0 { 0.32 } else { 0.22 }) * H as f32) as usize;
         for (top, bottom) in [
             (center_y - 16, center_y + 17),
             (center_y + 29, center_y + 45),
@@ -943,6 +944,226 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         mid_dist > 1_000 && mid_dist < full_dist,
         "Record lyrics did not slowly fade during sentence gap (mid={mid_dist}, full={full_dist})"
     );
+
+    // Timeline edge glow reacts ONLY to bass (not treble or general activity).
+    let tl_edge_quiet = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 11.6,
+            motion: 11.6,
+            edge_phase: 0.16,
+            signal: Signal::default(),
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let tl_edge_treble = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 11.6,
+            motion: 11.6,
+            edge_phase: 0.16,
+            signal: Signal {
+                bass: 0.0,
+                treble: 0.95,
+                activity: 0.95,
+                bins: [0.6; crate::capture::BINS],
+            },
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let tl_edge_bass = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 11.6,
+            motion: 11.6,
+            edge_phase: 0.16,
+            signal: Signal {
+                bass: 0.92,
+                treble: 0.0,
+                activity: 0.0,
+                bins: [0.0; crate::capture::BINS],
+            },
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let top_border_diff = |a: &[u8], b: &[u8]| -> u64 {
+        (0..16)
+            .map(|y| {
+                let row = y * W * 4;
+                (row + W / 4 * 4..row + W * 3 / 4 * 4)
+                    .map(|idx| u64::from(a[idx].abs_diff(b[idx])))
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let treble_border = top_border_diff(&tl_edge_quiet, &tl_edge_treble);
+    let bass_border = top_border_diff(&tl_edge_quiet, &tl_edge_bass);
+    assert_eq!(
+        treble_border, 0,
+        "Timeline edge glow leaked high frequencies / treble (diff={treble_border})"
+    );
+    assert!(
+        bass_border > 6_000,
+        "Timeline edge glow did not react to bass (diff={bass_border})"
+    );
+
+    // Timeline & Constellation instrumental gap + pure instrumental track visualizers.
+    let long_gap = crate::timing::lrc_with_duration(
+        "[00:01.00]<00:01.00>Slow <00:01.50>light<00:02.00>\n[00:14.00]<00:14.00>Return<00:15.00>",
+        20.0,
+    );
+    let tl_wave_morph = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 4.10,
+            motion: 4.10,
+            signal: Signal {
+                bass: 0.78,
+                ..Signal::sample(4.10)
+            },
+            lyrics: &long_gap,
+            ..base
+        },
+        TIMELINE,
+    );
+    let tl_wave_a = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 8.00,
+            motion: 8.00,
+            signal: Signal {
+                bass: 0.88,
+                ..Signal::sample(8.00)
+            },
+            lyrics: &long_gap,
+            ..base
+        },
+        TIMELINE,
+    );
+    let tl_wave_b = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 8.70,
+            motion: 8.70,
+            signal: Signal {
+                bass: 0.90,
+                ..Signal::sample(8.70)
+            },
+            lyrics: &long_gap,
+            ..base
+        },
+        TIMELINE,
+    );
+    let wave_anim_diff = tl_wave_a
+        .iter()
+        .zip(&tl_wave_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 16)
+        .count();
+    assert!(
+        wave_anim_diff > 4_000,
+        "Timeline instrumental wave did not animate smoothly ({wave_anim_diff} bytes changed)"
+    );
+
+    let inst_const_a = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 5.0,
+            motion: 5.0,
+            edge_phase: 0.22,
+            signal: Signal {
+                bass: 0.86,
+                ..Signal::sample(5.0)
+            },
+            lyrics: &empty,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let inst_const_b = capture(
+        &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
+            time: 6.1,
+            motion: 6.1,
+            edge_phase: 0.34,
+            signal: Signal {
+                bass: 0.88,
+                ..Signal::sample(6.1)
+            },
+            lyrics: &empty,
+            ..base
+        },
+        CONSTELLATION,
+    );
+    let inst_const_diff = inst_const_a
+        .iter()
+        .zip(&inst_const_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 16)
+        .count();
+    assert!(
+        inst_const_diff > 5_000,
+        "Constellation pure instrumental mode did not animate ({inst_const_diff} bytes changed)"
+    );
+
+    // Permanent Record mini-disc + queue setting remains visible when overlay fades.
+    let rec_hidden_queue = capture(
+        &Frame {
+            overlay_opacity: 0.0,
+            always_show_queue: false,
+            lyrics: &line_lyrics,
+            ..base
+        },
+        RECORD,
+    );
+    let rec_pinned_queue = capture(
+        &Frame {
+            overlay_opacity: 0.0,
+            always_show_queue: true,
+            lyrics: &line_lyrics,
+            ..base
+        },
+        RECORD,
+    );
+    let pinned_diff: usize = (H - 250..H)
+        .map(|y| {
+            let row = y * W * 4;
+            (0..360)
+                .filter(|x| {
+                    let i = row + x * 4;
+                    rec_hidden_queue[i].abs_diff(rec_pinned_queue[i]) > 16
+                        || rec_hidden_queue[i + 1].abs_diff(rec_pinned_queue[i + 1]) > 16
+                        || rec_hidden_queue[i + 2].abs_diff(rec_pinned_queue[i + 2]) > 16
+                })
+                .count()
+        })
+        .sum();
+    assert!(
+        pinned_diff > 4_000,
+        "Permanent Record queue setting did not keep mini-disc and queue visible ({pinned_diff} pixels changed)"
+    );
+
+    if let Some(folder) = &outputs {
+        std::fs::create_dir_all(folder).unwrap();
+        let save_qa = |name: &str, bgra: &[u8]| {
+            let rgb: Vec<u8> = bgra
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect();
+            image::save_buffer(folder.join(name), &rgb, W as u32, H as u32, image::ColorType::Rgb8)
+                .unwrap();
+        };
+        save_qa("timeline-wave-morph.png", &tl_wave_morph);
+        save_qa("timeline-instrumental-wave.png", &tl_wave_a);
+        save_qa("timeline-treble-ignored-edge.png", &tl_edge_treble);
+        save_qa("timeline-bass-lit-edge.png", &tl_edge_bass);
+        save_qa("constellation-no-lyrics.png", &inst_const_a);
+        save_qa("record-pinned-queue.png", &rec_pinned_queue);
+    }
 
     drop(painter);
     unsafe {

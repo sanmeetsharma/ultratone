@@ -10,7 +10,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -18,13 +18,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::{
-    core::AgileReference,
-    Media::Control::{
-        GlobalSystemMediaTransportControlsSession as Session,
-        GlobalSystemMediaTransportControlsSessionManager as Manager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    core::{AgileReference, Interface},
+    Media::{
+        Control::{
+            GlobalSystemMediaTransportControlsSession as Session,
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        },
+        MediaPlaybackAutoRepeatMode,
     },
     Storage::Streams::{DataReader, IRandomAccessStreamReference},
+    Win32::{
+        Media::Audio::{
+            eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IAudioSessionControl2,
+            IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
+            MMDeviceEnumerator,
+        },
+        System::Com::{CoCreateInstance, CLSCTX_ALL},
+    },
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -151,12 +162,42 @@ impl Artwork {
 }
 
 pub type Latest = Arc<Mutex<Option<Track>>>;
+pub type Transport = Arc<Mutex<TransportState>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct TransportState {
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
+    pub volume: Option<f32>,
+}
 
 #[derive(Clone, Copy)]
 pub enum Control {
     Previous,
     Toggle,
     Next,
+    Seek(f64),
+    Shuffle(bool),
+    Repeat(RepeatMode),
+    Volume(f32),
 }
 
 fn select(manager: &Manager, source: Source) -> Option<Session> {
@@ -252,7 +293,95 @@ impl Clock {
     }
 }
 
-pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control>) {
+fn endpoint_device() -> Option<IMMDevice> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()
+    }
+}
+
+fn read_source_volume(source: Source) -> Option<f32> {
+    if source == Source::Sample {
+        return None;
+    }
+    let device = endpoint_device()?;
+    if source == Source::System {
+        let vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None).ok()? };
+        return unsafe { vol.GetMasterVolumeLevelScalar().ok() }.map(|v| v.clamp(0.0, 1.0));
+    }
+    let pids = crate::capture::process_ids(source);
+    if pids.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let list = mgr.GetSessionEnumerator().ok()?;
+        let count = list.GetCount().ok()?;
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+            if pids.contains(&pid) {
+                if let Ok(simple) = ctrl2.cast::<ISimpleAudioVolume>() {
+                    if let Ok(level) = simple.GetMasterVolume() {
+                        return Some(level.clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_source_volume(source: Source, level: f32) -> bool {
+    let level = level.clamp(0.0, 1.0);
+    if source == Source::Sample {
+        return false;
+    }
+    let Some(device) = endpoint_device() else {
+        return false;
+    };
+    if source == Source::System {
+        if let Ok(vol) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+            return unsafe { vol.SetMasterVolumeLevelScalar(level, std::ptr::null()) }.is_ok();
+        }
+        return false;
+    }
+    let pids = crate::capture::process_ids(source);
+    if pids.is_empty() {
+        return false;
+    }
+    let mut updated = false;
+    unsafe {
+        if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+            if let Ok(list) = mgr.GetSessionEnumerator() {
+                if let Ok(count) = list.GetCount() {
+                    for i in 0..count {
+                        let Ok(ctrl) = list.GetSession(i) else { continue };
+                        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+                        let Ok(pid) = ctrl2.GetProcessId() else { continue };
+                        if pids.contains(&pid) {
+                            if let Ok(simple) = ctrl2.cast::<ISimpleAudioVolume>() {
+                                if simple.SetMasterVolume(level, std::ptr::null()).is_ok() {
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    updated
+}
+
+pub fn start(
+    selected: Arc<AtomicU8>,
+    latest: Latest,
+    transport: Transport,
+    controls: Receiver<Control>,
+) {
     let (queue, requests) =
         mpsc::sync_channel::<(String, AgileReference<IRandomAccessStreamReference>)>(1);
     let (respond, images) = mpsc::sync_channel(2);
@@ -280,6 +409,7 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
         let mut last_art: Option<Instant> = None;
         let mut old_timeline = None;
         let mut previous_source = None;
+        let mut last_vol_poll = Instant::now() - Duration::from_secs(1);
         loop {
             let source = Source::ALL[selected.load(Ordering::Relaxed) as usize];
             if previous_source != Some(source) {
@@ -287,6 +417,7 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
                 clock = Clock::default();
                 old_timeline = None;
                 last_art = None;
+                *transport.lock().unwrap() = TransportState::default();
                 previous_source = Some(source);
             }
             if source == Source::Sample {
@@ -356,6 +487,22 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
                                     current.position =
                                         clock.update(ticks, stamp, playing, rate, now, utc_ticks());
                                 }
+                                let shuffle = info
+                                    .IsShuffleActive()
+                                    .ok()
+                                    .and_then(|value| value.Value().ok());
+                                let repeat = info
+                                    .AutoRepeatMode()
+                                    .ok()
+                                    .and_then(|value| value.Value().ok())
+                                    .map(|mode| match mode {
+                                        MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
+                                        MediaPlaybackAutoRepeatMode::Track => RepeatMode::One,
+                                        _ => RepeatMode::Off,
+                                    });
+                                let mut t_state = transport.lock().unwrap();
+                                t_state.shuffle = shuffle;
+                                t_state.repeat = repeat;
                             }
                             for (id, cover) in images.try_iter() {
                                 if id == current.id {
@@ -382,25 +529,82 @@ pub fn start(selected: Arc<AtomicU8>, latest: Latest, controls: Receiver<Control
                         *latest.lock().unwrap() = None;
                     }
                 }
-                if let Some(command) = controls
+                while let Some(command) = controls
                     .try_recv()
                     .ok()
                     .filter(|_| selected.load(Ordering::Relaxed) == source as u8)
                 {
-                    let result = match command {
-                        Control::Previous => session.TrySkipPreviousAsync(),
-                        Control::Toggle => session.TryTogglePlayPauseAsync(),
-                        Control::Next => session.TrySkipNextAsync(),
-                    };
-                    if let Ok(op) = result {
-                        let _ = op.join();
+                    match command {
+                        Control::Volume(level) => {
+                            if write_source_volume(source, level) {
+                                transport.lock().unwrap().volume = Some(level.clamp(0.0, 1.0));
+                            }
+                        }
+                        Control::Previous => {
+                            if let Ok(op) = session.TrySkipPreviousAsync() {
+                                let _ = op.join();
+                            }
+                        }
+                        Control::Toggle => {
+                            if let Ok(op) = session.TryTogglePlayPauseAsync() {
+                                let _ = op.join();
+                            }
+                        }
+                        Control::Next => {
+                            if let Ok(op) = session.TrySkipNextAsync() {
+                                let _ = op.join();
+                            }
+                        }
+                        Control::Seek(secs) => {
+                            let begin = session
+                                .GetTimelineProperties()
+                                .ok()
+                                .and_then(|t| t.StartTime().ok())
+                                .map_or(0, |t| t.Duration);
+                            let target_ticks =
+                                begin + (secs.max(0.0) * 10_000_000.0).round() as i64;
+                            if let Ok(op) = session.TryChangePlaybackPositionAsync(target_ticks) {
+                                let _ = op.join();
+                            }
+                        }
+                        Control::Shuffle(state) => {
+                            if let Ok(op) = session.TryChangeShuffleActiveAsync(state) {
+                                let _ = op.join();
+                            }
+                        }
+                        Control::Repeat(mode) => {
+                            let native = match mode {
+                                RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
+                                RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+                                RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+                            };
+                            if let Ok(op) = session.TryChangeAutoRepeatModeAsync(native) {
+                                let _ = op.join();
+                            }
+                        }
                     }
                 }
             } else {
                 track = None;
                 clock = Clock::default();
                 *latest.lock().unwrap() = None;
-                let _ = controls.try_recv();
+                while let Some(command) = controls
+                    .try_recv()
+                    .ok()
+                    .filter(|_| selected.load(Ordering::Relaxed) == source as u8)
+                {
+                    if let Control::Volume(level) = command {
+                        if write_source_volume(source, level) {
+                            transport.lock().unwrap().volume = Some(level.clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+            if last_vol_poll.elapsed() >= Duration::from_millis(500) {
+                last_vol_poll = Instant::now();
+                if let Some(vol) = read_source_volume(source) {
+                    transport.lock().unwrap().volume = Some(vol);
+                }
             }
             thread::sleep(Duration::from_millis(215));
         }
@@ -650,8 +854,23 @@ fn catalog_lyrics(value: &Value, duration: f64) -> Lyrics {
     lyrics
 }
 
+#[cfg(test)]
 fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Error> {
+    online_lyrics_fast(agent, track, &AtomicBool::new(false))
+}
+
+fn online_lyrics_fast(
+    agent: &ureq::Agent,
+    track: &Track,
+    stop: &AtomicBool,
+) -> Result<Lyrics, ureq::Error> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Lyrics::default());
+    }
     let read = |url: url::Url| -> Result<Value, ureq::Error> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Value::Null);
+        }
         match agent.get(url.as_str()).call() {
             Ok(mut response) => response
                 .body_mut()
@@ -727,6 +946,9 @@ fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Err
         let candidates = matching_rows(&rows, track);
         let any_matched = !candidates.is_empty();
         for row in candidates.into_iter().take(6) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             if row["instrumental"].as_bool() == Some(true) {
                 continue;
             }
@@ -763,6 +985,9 @@ fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Err
     };
 
     // 2. Primary search using LRCLIB search (or v2/search fallback).
+    if stop.load(Ordering::Relaxed) {
+        return Ok(fallback);
+    }
     let primary = primary_artist(&track.row.artist);
     let (found, matched) = run_search(&mut fallback, &track.row.title, Some(primary), None)?;
     if let Some(word_synced) = found {
@@ -770,6 +995,9 @@ fn online_lyrics(agent: &ureq::Agent, track: &Track) -> Result<Lyrics, ureq::Err
     }
 
     // 3. Fallback search stripping "(feat. ...)" / "(with ...)" when LRCLIB indexes the bare title.
+    if stop.load(Ordering::Relaxed) {
+        return Ok(fallback);
+    }
     let core_title = strip_feature_tags(&track.row.title);
     if !core_title.is_empty() && (core_title != track.row.title || !matched) {
         if let Ok((found2, matched2)) = run_search(&mut fallback, core_title, Some(primary), None) {
@@ -874,19 +1102,22 @@ fn unison_query(agent: &ureq::Agent, title: &str, artist: &str, track: &Track) -
     Some(lyrics)
 }
 
-fn unison(agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
-    if track.duration < 2.0 {
+fn unison_fast(agent: &ureq::Agent, track: &Track, stop: &AtomicBool) -> Option<Lyrics> {
+    if track.duration < 2.0 || stop.load(Ordering::Relaxed) {
         return None;
-    }
-    if let Some(found) = unison_query(agent, &track.row.title, &track.row.artist, track) {
-        return Some(found);
     }
     let core = strip_feature_tags(&track.row.title);
     let prim = primary_artist(&track.row.artist);
-    if core != track.row.title || prim != track.row.artist {
-        return unison_query(agent, core, prim, track);
+    if !core.is_empty() && !prim.is_empty() && (core != track.row.title || prim != track.row.artist)
+    {
+        if let Some(found) = unison_query(agent, core, prim, track) {
+            return Some(found);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
     }
-    None
+    unison_query(agent, &track.row.title, &track.row.artist, track)
 }
 
 pub type LyricRequests = Arc<Mutex<Option<Track>>>;
@@ -902,10 +1133,15 @@ pub fn same_duration(a: f64, b: f64) -> bool {
 }
 
 pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<LyricReply>) {
+    enum RaceOutcome {
+        Lyrics(Option<Lyrics>),
+        Catalog(Result<Lyrics, ureq::Error>),
+    }
+
     thread::spawn(move || {
-        let agent = crate::http_agent();
+        let fast_agent = crate::http_agent_with_timeout(3);
         let mut spicy = crate::spicy::Provider::from_env();
-        let mut constelyric = crate::lyric_sources::Provider::new();
+        let constelyric = crate::lyric_sources::Provider::new();
         let mut cache: VecDeque<(String, f64, Arc<Lyrics>, Instant)> = VecDeque::new();
         loop {
             let next = latest.lock().unwrap().take();
@@ -923,44 +1159,106 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
                     });
                 } else {
                     let mut found = local_lyrics(&folder, &track);
-                    let mut retry = false;
+                    let mut aborted = false;
                     track.row = catalog_identity(&track.row);
                     if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
                         && !track.row.artist.is_empty()
                     {
                         if let Some(exact) = spicy
                             .as_mut()
-                            .and_then(|provider| provider.lyrics(&agent, &track))
+                            .and_then(|provider| provider.lyrics(&fast_agent, &track))
                         {
                             found = Some(exact);
                         }
                     }
+                    let mut catalog_err = false;
                     if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
                         && !track.row.artist.is_empty()
                     {
-                        if let Some(plus) = constelyric.lyrics(&agent, &track) {
-                            if !plus.lines.is_empty() || found.is_none() {
-                                found = Some(plus);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let (tx, rx) = mpsc::channel();
+                        {
+                            let tx = tx.clone();
+                            let agent = fast_agent.clone();
+                            let track = track.clone();
+                            let stop = stop.clone();
+                            let provider = constelyric.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(RaceOutcome::Lyrics(
+                                    provider.lyrics_fast(&agent, &track, &stop),
+                                ));
+                            });
+                        }
+                        {
+                            let tx = tx.clone();
+                            let agent = fast_agent.clone();
+                            let track = track.clone();
+                            let stop = stop.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(RaceOutcome::Catalog(online_lyrics_fast(
+                                    &agent, &track, &stop,
+                                )));
+                            });
+                        }
+                        {
+                            let agent = fast_agent.clone();
+                            let track = track.clone();
+                            let stop = stop.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(RaceOutcome::Lyrics(unison_fast(
+                                    &agent, &track, &stop,
+                                )));
+                            });
+                        }
+
+                        let mut remaining = 3;
+                        while remaining > 0 {
+                            if latest.lock().unwrap().is_some() {
+                                stop.store(true, Ordering::Relaxed);
+                                aborted = true;
+                                break;
+                            }
+                            match rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(RaceOutcome::Lyrics(Some(lyrics))) => {
+                                    let word_sync = !lyrics.lines.is_empty();
+                                    if word_sync || found.as_ref().is_none_or(|l| !l.has_lines()) {
+                                        found = Some(lyrics);
+                                    }
+                                    if word_sync {
+                                        stop.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    remaining -= 1;
+                                }
+                                Ok(RaceOutcome::Lyrics(None)) => remaining -= 1,
+                                Ok(RaceOutcome::Catalog(Ok(catalog))) => {
+                                    let word_sync = !catalog.lines.is_empty();
+                                    if word_sync
+                                        || (catalog.has_lines()
+                                            && found.as_ref().is_none_or(|l| !l.has_lines()))
+                                    {
+                                        found = Some(catalog);
+                                    }
+                                    if word_sync {
+                                        stop.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    remaining -= 1;
+                                }
+                                Ok(RaceOutcome::Catalog(Err(_))) => {
+                                    catalog_err = true;
+                                    remaining -= 1;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         }
+                        stop.store(true, Ordering::Relaxed);
                     }
-                    if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
-                        && !track.row.artist.is_empty()
-                    {
-                        let catalog = online_lyrics(&agent, &track);
-                        retry = catalog.is_err() && found.is_none();
-                        if let Ok(catalog) = catalog {
-                            if found.is_none() || !catalog.lines.is_empty() {
-                                found = Some(catalog);
-                            }
-                        }
-                        if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty()) {
-                            if let Some(exact) = unison(&agent, &track) {
-                                retry = false;
-                                found = Some(exact);
-                            }
-                        }
+                    if aborted {
+                        continue;
                     }
+                    let retry = catalog_err && found.as_ref().is_none_or(|l| !l.has_lines());
                     let lyrics = Arc::new(found.unwrap_or_default());
                     if lyrics.has_lines() && !retry {
                         cache.push_back((
@@ -981,7 +1279,7 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
                     });
                 }
             }
-            thread::sleep(Duration::from_millis(90));
+            thread::sleep(Duration::from_millis(20));
         }
     });
 }

@@ -67,6 +67,39 @@ impl Source {
     }
 }
 
+pub fn process_ids(source: Source) -> Vec<u32> {
+    let Some(executable) = source.exe() else {
+        return Vec::new();
+    };
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    unsafe {
+        let mut row = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut row).is_ok() {
+            loop {
+                let n = row
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(row.szExeFile.len());
+                if String::from_utf16_lossy(&row.szExeFile[..n]).eq_ignore_ascii_case(executable) {
+                    ids.push(row.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut row).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    ids
+}
+
 pub fn process(source: Source) -> Option<u32> {
     let executable = source.exe()?;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };

@@ -65,7 +65,11 @@
                 queue: ahead && (ahead.length || !next.length) ? ahead : null,
                 progress_ms: Math.max(0, Math.round(player.getProgress() || 0)),
                 duration_ms: Math.round(duration),
-                playing: Boolean(player.isPlaying())
+                playing: Boolean(player.isPlaying()),
+                shuffle: typeof player.getShuffle === "function" ? Boolean(player.getShuffle()) : null,
+                repeat: typeof player.getRepeat === "function" ? Number(player.getRepeat()) : null,
+                volume: typeof player.getVolume === "function" ? Number(player.getVolume()) : null,
+                liked: typeof player.getHeart === "function" ? Boolean(player.getHeart()) : null
             }));
         }
 
@@ -74,6 +78,38 @@
             socket.onopen = () => {
                 publish();
                 interval = setInterval(publish, 400);
+            };
+            socket.onmessage = (event) => {
+                let cmd;
+                try { cmd = JSON.parse(event.data); } catch { return; }
+                if (!cmd || typeof cmd.op !== "string") return;
+                switch (cmd.op) {
+                    case "seek":
+                        if (Number.isFinite(cmd.value)) player.seek?.(Math.max(0, Math.round(cmd.value)));
+                        break;
+                    case "shuffle":
+                        player.toggleShuffle?.();
+                        break;
+                    case "repeat":
+                        player.toggleRepeat?.();
+                        break;
+                    case "volume":
+                        if (Number.isFinite(cmd.value)) player.setVolume?.(Math.max(0, Math.min(1, Number(cmd.value))));
+                        break;
+                    case "like":
+                        player.toggleHeart?.();
+                        break;
+                    case "toggle":
+                        player.togglePlay?.();
+                        break;
+                    case "next":
+                        player.next?.();
+                        break;
+                    case "previous":
+                        player.back?.();
+                        break;
+                }
+                setTimeout(publish, 100);
             };
             socket.onclose = () => {
                 clearInterval(interval);

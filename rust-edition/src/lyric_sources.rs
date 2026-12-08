@@ -8,6 +8,11 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -64,9 +69,10 @@ impl Health {
     }
 }
 
+#[derive(Clone)]
 pub struct Provider {
     lyricsplus: crate::lyricsplus::Provider,
-    health: Health,
+    health: Arc<Mutex<Health>>,
     musixmatch_key: Option<String>,
 }
 
@@ -79,98 +85,123 @@ impl Provider {
             .filter(|k| !k.is_empty());
         Self {
             lyricsplus: crate::lyricsplus::Provider::new(),
-            health: Health::default(),
+            health: Arc::new(Mutex::new(Health::default())),
             musixmatch_key,
         }
     }
 
-    /// Run Constelyric's multi-source cascade: the first source returning true
-    /// word-synced lines wins immediately; line-synced matches are kept as fallback
-    /// while checking remaining word-sync providers.
+    /// Run Constelyric providers concurrently: all healthy sources race at once
+    /// and the first word-synced result cancels slower queries and wins immediately.
+    #[cfg(test)]
     pub fn lyrics(&mut self, agent: &ureq::Agent, track: &Track) -> Option<Lyrics> {
-        let mut fallback: Option<Lyrics> = None;
+        let stop = Arc::new(AtomicBool::new(false));
+        let winner = self.lyrics_fast(agent, track, &stop);
+        stop.store(true, Ordering::Relaxed);
+        winner
+    }
 
-        let try_source = |health: &mut Health,
-                          fallback: &mut Option<Lyrics>,
-                          id: SourceKind,
-                          op: &dyn Fn() -> Result<Option<Lyrics>, ()>|
-         -> Option<Lyrics> {
-            if health.is_tripped(id) {
-                return None;
+    pub fn lyrics_fast(
+        &self,
+        agent: &ureq::Agent,
+        track: &Track,
+        stop: &Arc<AtomicBool>,
+    ) -> Option<Lyrics> {
+        enum Found {
+            Source(Result<Option<Lyrics>, ()>),
+            Plus(Option<Lyrics>),
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut active = 0_usize;
+
+        let spawn_source = |kind: SourceKind,
+                            op: Box<dyn FnOnce(&ureq::Agent, &Track, &AtomicBool) -> Result<Option<Lyrics>, ()> + Send>| {
+            if self.health.lock().unwrap().is_tripped(kind) {
+                return 0;
             }
-            match op() {
-                Ok(found) => {
-                    health.record(id, true);
-                    if let Some(lyrics) = found {
+            let tx = tx.clone();
+            let agent = agent.clone();
+            let track = track.clone();
+            let stop = stop.clone();
+            let health = self.health.clone();
+            thread::spawn(move || {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let res = op(&agent, &track, &stop);
+                health.lock().unwrap().record(kind, res.is_ok());
+                let _ = tx.send(Found::Source(res));
+            });
+            1
+        };
+
+        active += spawn_source(
+            SourceKind::LrcRed,
+            Box::new(|a, t, s| fetch_lrcred(a, t, s)),
+        );
+        active += spawn_source(
+            SourceKind::BiniLyrics,
+            Box::new(|a, t, s| fetch_binilyrics(a, t, s)),
+        );
+        active += spawn_source(
+            SourceKind::BetterLyrics,
+            Box::new(|a, t, s| fetch_betterlyrics(a, t, s)),
+        );
+        active += spawn_source(
+            SourceKind::KuGou,
+            Box::new(|a, t, s| fetch_kugou(a, t, s)),
+        );
+
+        {
+            active += 1;
+            let tx = tx.clone();
+            let agent = agent.clone();
+            let track = track.clone();
+            let stop = stop.clone();
+            let plus = self.lyricsplus.clone();
+            thread::spawn(move || {
+                let res = plus.lyrics_fast(&agent, &track, &stop);
+                let _ = tx.send(Found::Plus(res));
+            });
+        }
+
+        if let Some(key) = self.musixmatch_key.clone() {
+            active += spawn_source(
+                SourceKind::Musixmatch,
+                Box::new(move |a, t, s| fetch_musixmatch(a, t, &key, s)),
+            );
+        }
+
+        drop(tx);
+        let _ = SourceKind::ALL;
+        let mut fallback: Option<Lyrics> = None;
+        let mut pending = active;
+        while pending > 0 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => {
+                    pending -= 1;
+                    let candidate = match msg {
+                        Found::Source(Ok(found)) => found,
+                        Found::Source(Err(())) => None,
+                        Found::Plus(found) => found,
+                    };
+                    if let Some(lyrics) = candidate {
                         if !lyrics.lines.is_empty() {
+                            stop.store(true, Ordering::Relaxed);
                             return Some(lyrics);
                         }
                         if fallback.is_none() && lyrics.has_lines() {
-                            *fallback = Some(lyrics);
+                            fallback = Some(lyrics);
                         }
                     }
                 }
-                Err(()) => health.record(id, false),
-            }
-            None
-        };
-
-        // 1. lrc.red (community word-by-word JSON + TTML)
-        if let Some(win) = try_source(&mut self.health, &mut fallback, SourceKind::LrcRed, &|| {
-            fetch_lrcred(agent, track)
-        }) {
-            return Some(win);
-        }
-
-        // 2. BiniLyrics (Apple-style TTML)
-        if let Some(win) =
-            try_source(&mut self.health, &mut fallback, SourceKind::BiniLyrics, &|| {
-                fetch_binilyrics(agent, track)
-            })
-        {
-            return Some(win);
-        }
-
-        // 3. LyricsPlus (4 KPOE mirrors: Apple Music, LyricsPlus, Musixmatch, Spotify)
-        if let Some(plus) = self.lyricsplus.lyrics(agent, track) {
-            if !plus.lines.is_empty() {
-                return Some(plus);
-            }
-            if fallback.is_none() && plus.has_lines() {
-                fallback = Some(plus);
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-
-        // 4. KuGou (KRC syllable-timed + LRC fallback)
-        if let Some(win) = try_source(&mut self.health, &mut fallback, SourceKind::KuGou, &|| {
-            fetch_kugou(agent, track)
-        }) {
-            return Some(win);
-        }
-
-        // 5. BetterLyrics (Apple-style TTML)
-        if let Some(win) = try_source(
-            &mut self.health,
-            &mut fallback,
-            SourceKind::BetterLyrics,
-            &|| fetch_betterlyrics(agent, track),
-        ) {
-            return Some(win);
-        }
-
-        // 6. Musixmatch (optional bring-your-own key)
-        if let Some(key) = self.musixmatch_key.as_deref() {
-            if let Some(win) = try_source(
-                &mut self.health,
-                &mut fallback,
-                SourceKind::Musixmatch,
-                &|| fetch_musixmatch(agent, track, key),
-            ) {
-                return Some(win);
-            }
-        }
-
-        let _ = SourceKind::ALL;
         fallback
     }
 }
@@ -223,9 +254,11 @@ fn query_pairs(track: &Track) -> Vec<(String, String)> {
     let first = (track.row.artist.clone(), track.row.title.clone());
     let cleaned = (first_artist(&track.row.artist), clean_title(&track.row.title));
     let mut out = Vec::with_capacity(3);
-    out.push(first.clone());
-    if cleaned != first && !cleaned.0.is_empty() && !cleaned.1.is_empty() {
+    if !cleaned.0.is_empty() && !cleaned.1.is_empty() {
         out.push(cleaned);
+    }
+    if !out.iter().any(|p| p == &first) && !first.0.is_empty() && !first.1.is_empty() {
+        out.push(first);
     }
     let prim = primary_artist(&track.row.artist).to_owned();
     let stripped = strip_feature_tags(&track.row.title).to_owned();
@@ -377,8 +410,15 @@ pub(crate) fn parse_lrcred_song(song: &Value, duration: f64, isrc: Option<&str>)
     None
 }
 
-fn fetch_lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn fetch_lrcred(
+    agent: &ureq::Agent,
+    track: &Track,
+    stop: &AtomicBool,
+) -> Result<Option<Lyrics>, ()> {
     for (artist, title) in query_pairs(track) {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Ok(mut url) = Url::parse("https://lrc.red/match.json") else {
             continue;
         };
@@ -412,8 +452,15 @@ fn fetch_lrcred(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()
     Ok(None)
 }
 
-fn fetch_binilyrics(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn fetch_binilyrics(
+    agent: &ureq::Agent,
+    track: &Track,
+    stop: &AtomicBool,
+) -> Result<Option<Lyrics>, ()> {
     for (artist, title) in query_pairs(track) {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Ok(mut url) = Url::parse("https://lyrics-api.binimum.org/") else {
             continue;
         };
@@ -565,7 +612,14 @@ fn strip_angle_tags(raw: &str) -> String {
     out
 }
 
-fn fetch_kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn fetch_kugou(
+    agent: &ureq::Agent,
+    track: &Track,
+    stop: &AtomicBool,
+) -> Result<Option<Lyrics>, ()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let keyword = format!(
         "{} - {}",
         clean_title(&track.row.title),
@@ -595,6 +649,9 @@ fn fetch_kugou(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()>
         .collect();
 
     for hash in hashes {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Ok(mut cand_url) = Url::parse("https://lyrics.kugou.com/search") else {
             continue;
         };
@@ -681,8 +738,15 @@ pub(crate) fn parse_betterlyrics_body(body: &str) -> Option<Lyrics> {
     }
 }
 
-fn fetch_betterlyrics(agent: &ureq::Agent, track: &Track) -> Result<Option<Lyrics>, ()> {
+fn fetch_betterlyrics(
+    agent: &ureq::Agent,
+    track: &Track,
+    stop: &AtomicBool,
+) -> Result<Option<Lyrics>, ()> {
     for (artist, title) in query_pairs(track) {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let Ok(mut url) = Url::parse("https://lyrics-api.boidu.dev/getLyrics") else {
             continue;
         };
@@ -772,7 +836,15 @@ fn musixmatch_call(
     }
 }
 
-fn fetch_musixmatch(agent: &ureq::Agent, track: &Track, key: &str) -> Result<Option<Lyrics>, ()> {
+fn fetch_musixmatch(
+    agent: &ureq::Agent,
+    track: &Track,
+    key: &str,
+    stop: &AtomicBool,
+) -> Result<Option<Lyrics>, ()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let title = clean_title(&track.row.title);
     let artist = first_artist(&track.row.artist);
     let Some(body) = musixmatch_call(
@@ -917,6 +989,36 @@ mod tests {
         assert!(health.is_tripped(SourceKind::LrcRed));
         health.record(SourceKind::LrcRed, true);
         assert!(!health.is_tripped(SourceKind::LrcRed));
+    }
+
+    #[test]
+    fn query_pairs_prioritize_clean_and_honor_stop_flag() {
+        let track = Track {
+            id: "fast".into(),
+            row: Row {
+                title: "Dracula (with JENNIE)".into(),
+                artist: "Tame Impala, JENNIE".into(),
+            },
+            album: String::new(),
+            duration: 206.0,
+            position: Position::default(),
+            spotify: true,
+            art: None,
+            canvas_url: None,
+        };
+        let pairs = query_pairs(&track);
+        assert_eq!(pairs[0], ("Tame Impala".to_owned(), "Dracula".to_owned()));
+        assert_eq!(
+            pairs[1],
+            (
+                "Tame Impala, JENNIE".to_owned(),
+                "Dracula (with JENNIE)".to_owned()
+            )
+        );
+        let provider = Provider::new();
+        let agent = crate::http_agent_with_timeout(1);
+        let stop = Arc::new(AtomicBool::new(true));
+        assert!(provider.lyrics_fast(&agent, &track, &stop).is_none());
     }
 
     #[test]

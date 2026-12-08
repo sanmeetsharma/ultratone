@@ -1,4 +1,5 @@
 use crate::{
+    capture::BINS,
     paint::{blend, Color, Font, Painter, INK, WHITE},
     scenes::{scene_backdrop, Frame},
     timing::Word,
@@ -286,6 +287,7 @@ fn draw_sky(
     hi: Color,
     out: f32,
     frozen: bool,
+    inst: f32,
 ) {
     if nodes.is_empty() {
         return;
@@ -298,10 +300,22 @@ fn draw_sky(
     let lift = -ease_o * 22.0 * k;
     let defocus_out = ease_o * 0.45;
     let n = nodes.len();
+    let bass = f.signal.bass.clamp(0.0, 1.0);
+    let inst = if frozen { 0.0 } else { inst.clamp(0.0, 1.0) };
 
     let positions: Vec<(f32, f32)> = nodes
         .iter()
-        .map(|nd| node_drift(nd, f.motion, lift, k))
+        .enumerate()
+        .map(|(i, nd)| {
+            let (mut x, mut y) = node_drift(nd, f.motion, lift, k);
+            if inst > 0.01 {
+                let bin = f.signal.bins[(i * 4) % BINS].clamp(0.0, 1.0);
+                let amp = (5.0 + 16.0 * bass + 12.0 * bin) * k * inst;
+                x += (f.motion * 1.6 + i as f32 * 1.1).sin() * amp * 0.45;
+                y += (f.motion * 2.1 + i as f32 * 0.85).cos() * amp * 0.70;
+            }
+            (x, y)
+        })
         .collect();
     let alphas: Vec<f32> = nodes
         .iter()
@@ -316,7 +330,12 @@ fn draw_sky(
         })
         .collect();
 
-    // 1. Growing connecting constellation lines
+    // 1. Growing & music-reactive bending constellation lines + steady flowing white stream
+    let stream_cursor = if inst > 0.01 && n > 1 {
+        Some((f.motion * 0.34).rem_euclid(1.0) * (n - 1) as f32)
+    } else {
+        None
+    };
     for (i, nd) in nodes.iter().enumerate() {
         let (bx, by) = positions[i];
         let age = ((f.time - nd.born).max(0.0)) as f32;
@@ -333,16 +352,61 @@ fn draw_sky(
                 0.40 * alphas[i].min(alphas[j]) / 0.45
             };
             let line_alpha = (0.58 * la.min(0.80)) * fade;
-            p.gradient_line(
-                (ax, ay),
-                end,
-                3.4 * k,
-                hi,
-                line_alpha * 0.22,
-                hi,
-                line_alpha * 0.26,
-            );
-            p.gradient_line((ax, ay), end, 1.35 * k, hi, line_alpha, hi, line_alpha);
+            if inst > 0.01 && g > 0.90 {
+                let dx = end.0 - ax;
+                let dy = end.1 - ay;
+                let len = dx.hypot(dy).max(1.0);
+                let nx = -dy / len;
+                let ny = dx / len;
+                let bin = f.signal.bins[(i * 5 + j * 3) % BINS].clamp(0.0, 1.0);
+                let bow = ((f.motion * 2.4 + i as f32 * 0.9).sin()
+                    * (8.0 + 26.0 * bass + 16.0 * bin)
+                    * k)
+                    * inst;
+                let c1 = (ax + dx * 0.33 + nx * bow, ay + dy * 0.33 + ny * bow);
+                let c2 = (ax + dx * 0.67 - nx * bow * 0.65, ay + dy * 0.67 - ny * bow * 0.65);
+                p.bezier(
+                    (ax, ay),
+                    c1,
+                    c2,
+                    end,
+                    (6.5 + 8.5 * bass * inst) * k,
+                    hi,
+                    (line_alpha * (0.24 + 0.36 * bass * inst)).clamp(0.0, 0.85),
+                    hi,
+                    (line_alpha * (0.28 + 0.38 * bass * inst)).clamp(0.0, 0.85),
+                );
+                let pulse_j = stream_cursor
+                    .map(|sc| (-(((j as f32 - sc).abs()) / 1.15).powi(2)).exp())
+                    .unwrap_or(0.0);
+                let pulse_i = stream_cursor
+                    .map(|sc| (-(((i as f32 - sc).abs()) / 1.15).powi(2)).exp())
+                    .unwrap_or(0.0);
+                let al_j = ((0.36 + 0.60 * pulse_j) * inst * fade).clamp(0.0, 1.0);
+                let al_i = ((0.36 + 0.60 * pulse_i) * inst * fade).clamp(0.0, 1.0);
+                p.bezier(
+                    (ax, ay),
+                    c1,
+                    c2,
+                    end,
+                    (2.0 + 1.4 * bass * inst + 0.6 * (pulse_j + pulse_i)) * k,
+                    WHITE,
+                    al_j,
+                    WHITE,
+                    al_i,
+                );
+            } else {
+                p.gradient_line(
+                    (ax, ay),
+                    end,
+                    3.4 * k,
+                    hi,
+                    line_alpha * 0.22,
+                    hi,
+                    line_alpha * 0.26,
+                );
+                p.gradient_line((ax, ay), end, 1.35 * k, hi, line_alpha, hi, line_alpha);
+            }
         }
     }
 
@@ -483,6 +547,7 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
     let mut ghost_out = 0.0_f32;
     let mut any_estimated = false;
     let mut pulse = 0.0_f32;
+    let mut instrumental_hold = 0.0_f32;
 
     if let Some(si) = active_sky_idx {
         let sky = &skies[si];
@@ -491,9 +556,16 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
         any_estimated = sky.iter().take(visible).any(|item| item.estimated);
         active_nodes = layout_sky(sky, visible, base_id, track_hash, w, h, f.time, false);
 
-        if let Some(last_nd) = active_nodes.last() {
-            let age = (f.time - last_nd.born).max(0.0) as f32;
+        if let Some(last_item) = visible.checked_sub(1).and_then(|i| sky.get(i)) {
+            let age = (f.time - last_item.word.start).max(0.0) as f32;
             pulse = (1.0 - age / 0.65).clamp(0.0, 1.0).powi(2);
+            let silence = (f.time - last_item.word.end).max(0.0) as f32;
+            let ramp_in = ((silence - 1.2) / 1.2).clamp(0.0, 1.0);
+            let ramp_out = skies
+                .get(si + 1)
+                .and_then(|nxt| nxt.first())
+                .map_or(1.0, |w| ((w.word.start - f.time) / 0.6).clamp(0.0, 1.0) as f32);
+            instrumental_hold = ramp_in * ramp_out;
         }
 
         if si > 0 {
@@ -519,9 +591,23 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
     scene_backdrop(p, f, color, &[], true);
     draw_border(p, f, hi, pulse);
     if !ghost_nodes.is_empty() {
-        draw_sky(p, f, &ghost_nodes, hi, ghost_out, true);
+        draw_sky(p, f, &ghost_nodes, hi, ghost_out, true, 0.0);
     }
-    draw_sky(p, f, &active_nodes, hi, 0.0, false);
+    if active_nodes.is_empty() {
+        if f.track.is_some() {
+            let intro_alpha = skies
+                .first()
+                .and_then(|s| s.first())
+                .map_or(1.0, |first| {
+                    ((first.word.start - f.time - 0.25) / 0.85).clamp(0.0, 1.0) as f32
+                });
+            if intro_alpha > 0.01 {
+                draw_instrumental_sky(p, f, track_hash, hi, intro_alpha);
+            }
+        }
+    } else {
+        draw_sky(p, f, &active_nodes, hi, 0.0, false, instrumental_hold);
+    }
 
     if any_estimated && f.overlay_opacity > 0.0 {
         p.center(
@@ -533,5 +619,106 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
             WHITE,
             0.72 * f.overlay_opacity,
         );
+    }
+}
+
+fn draw_instrumental_sky(
+    p: &mut Painter,
+    f: &Frame,
+    track_hash: u64,
+    hi: Color,
+    alpha: f32,
+) {
+    const STARS: usize = 13;
+    let (w, h) = (f.width, f.height);
+    let k = (h / 800.0).max(0.8);
+    let bass = f.signal.bass.clamp(0.0, 1.0);
+    let energy = (0.62 * bass + 0.25 * f.signal.activity + 0.13 * f.signal.treble).clamp(0.0, 1.0);
+    let cream = blend(hi, WHITE, 0.55);
+
+    let mut pts = [(0.0_f32, 0.0_f32); STARS];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let mut rng = SplitMix::from_parts(track_hash, i + 101, 17);
+        let u = i as f32 / (STARS - 1) as f32;
+        let base_x = w * (0.14 + u * 0.72 + rng.range(-0.025, 0.025));
+        let arc_y = (u * std::f32::consts::PI).sin() * 0.08 * h;
+        let base_y = h * (0.53 + rng.range(-0.14, 0.14)) - arc_y;
+        let bin = f.signal.bins[(i * 5) % BINS].clamp(0.0, 1.0);
+        let lift = bin * (18.0 + 34.0 * bass) * k * (if i % 2 == 0 { -1.0 } else { 1.0 });
+        let sway_x = (f.motion * 0.85 + i as f32 * 1.1).sin() * (4.0 + 8.0 * energy) * k;
+        let sway_y = (f.motion * 1.45 + i as f32 * 0.7).cos() * (5.0 + 14.0 * bass) * k + lift;
+        *pt = (base_x + sway_x, base_y + sway_y);
+    }
+
+    let head = (f.motion * 0.34).rem_euclid(1.0) * (STARS - 1) as f32;
+    let edges: Vec<(usize, usize)> = (0..STARS - 1)
+        .map(|i| (i, i + 1))
+        .chain([(1, 4), (4, 8), (6, 10)])
+        .collect();
+
+    for &(a_idx, b_idx) in &edges {
+        let a = pts[a_idx];
+        let b = pts[b_idx];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = dx.hypot(dy).max(1.0);
+        let nx = -dy / len;
+        let ny = dx / len;
+        let bin = f.signal.bins[(a_idx * 4 + 3) % BINS].clamp(0.0, 1.0);
+        let bow = (f.motion * 2.1 + a_idx as f32 * 0.8).sin()
+            * (8.0 + 28.0 * bass + 16.0 * bin)
+            * k;
+        let c1 = (a.0 + dx * 0.34 + nx * bow, a.1 + dy * 0.34 + ny * bow);
+        let c2 = (a.0 + dx * 0.66 - nx * bow * 0.6, a.1 + dy * 0.66 - ny * bow * 0.6);
+
+        let pulse_a = (-(((a_idx as f32 - head).abs()) / 1.1).powi(2)).exp();
+        let pulse_b = (-(((b_idx as f32 - head).abs()) / 1.1).powi(2)).exp();
+        let chain_link = b_idx == a_idx + 1;
+
+        p.bezier(
+            a,
+            c1,
+            c2,
+            b,
+            (8.0 + 10.0 * bass) * k,
+            hi,
+            (0.18 + 0.32 * bass) * alpha,
+            hi,
+            (0.18 + 0.32 * bass) * alpha,
+        );
+        let stream_base = if chain_link { 0.42 } else { 0.22 };
+        p.bezier(
+            a,
+            c1,
+            c2,
+            b,
+            (1.9 + 1.3 * bass + 1.1 * 0.5 * (pulse_a + pulse_b)) * k,
+            WHITE,
+            (stream_base + 0.56 * pulse_a) * alpha,
+            WHITE,
+            (stream_base + 0.56 * pulse_b) * alpha,
+        );
+    }
+
+    for (i, &(px, py)) in pts.iter().enumerate() {
+        let bin = f.signal.bins[(i * 5) % BINS].clamp(0.0, 1.0);
+        let pulse = (-(((i as f32 - head).abs()) / 0.85).powi(2)).exp();
+        let r = (6.0 + 6.5 * bin + 5.0 * bass + 4.5 * pulse) * k;
+        let star_al = ((0.55 + 0.30 * bin + 0.15 * pulse) * alpha).clamp(0.0, 1.0);
+        if pulse > 0.15 || bass > 0.55 {
+            let glare = (pulse * 0.75 + bass * 0.45).clamp(0.0, 1.0);
+            let arm = r * (1.4 + 2.8 * glare);
+            p.star_scaled(px, py, arm, r * 0.32, WHITE, 0.55 * glare * alpha);
+            p.star_scaled(px, py, r * 0.32, arm * 0.85, WHITE, 0.52 * glare * alpha);
+        }
+        p.glow(
+            px,
+            py,
+            r * (2.6 + 1.8 * bass),
+            r * (2.6 + 1.8 * bass),
+            hi,
+            (0.24 + 0.34 * bass + 0.18 * pulse) * alpha,
+        );
+        p.star(px, py, r, if pulse > 0.35 { WHITE } else { cream }, star_al);
     }
 }

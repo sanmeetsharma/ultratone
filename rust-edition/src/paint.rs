@@ -477,6 +477,133 @@ impl Painter {
         }
     }
 
+    pub fn poly(&self, pts: &[(f32, f32)], color: Color, alpha: f32) {
+        if pts.len() < 3 || alpha <= 0.002 {
+            return;
+        }
+        unsafe {
+            let Ok(factory) = self.target.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            sink.BeginFigure(point(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(point(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.brush.SetColor(&rgba(color, alpha));
+                self.target.FillGeometry(&path, &self.brush, None);
+            }
+        }
+    }
+
+    pub fn stroke_poly(
+        &self,
+        pts: &[(f32, f32)],
+        width: f32,
+        color: Color,
+        alpha: f32,
+        closed: bool,
+    ) {
+        if pts.len() < 2 || alpha <= 0.002 {
+            return;
+        }
+        unsafe {
+            let Ok(factory) = self.target.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            sink.BeginFigure(point(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(point(x, y));
+            }
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            if sink.Close().is_ok() {
+                self.brush.SetColor(&rgba(color, alpha));
+                self.target
+                    .DrawGeometry(&path, &self.brush, width, self.rounded_stroke.as_ref());
+            }
+        }
+    }
+
+    pub fn smooth_curve_stream(
+        &self,
+        pts: &[(f32, f32)],
+        width: f32,
+        stops: &[(f32, Color, f32)],
+    ) {
+        if pts.len() < 2 || stops.len() < 2 {
+            return;
+        }
+        unsafe {
+            let Ok(factory) = self.target.GetFactory() else {
+                return;
+            };
+            let Ok(path) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else {
+                return;
+            };
+            sink.BeginFigure(point(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            let last = pts.len() - 1;
+            for i in 0..last {
+                let p0 = pts[i];
+                let p1 = pts[i + 1];
+                let pm1 = pts[i.saturating_sub(1)];
+                let p2 = pts[(i + 2).min(last)];
+                let c1 = point(p0.0 + (p1.0 - pm1.0) / 6.0, p0.1 + (p1.1 - pm1.1) / 6.0);
+                let c2 = point(p1.0 - (p2.0 - p0.0) / 6.0, p1.1 - (p2.1 - p0.1) / 6.0);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: c1,
+                    point2: c2,
+                    point3: point(p1.0, p1.1),
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_err() {
+                return;
+            }
+            let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+                .iter()
+                .map(|&(pos, col, al)| D2D1_GRADIENT_STOP {
+                    position: pos.clamp(0.0, 1.0),
+                    color: rgba(col, al),
+                })
+                .collect();
+            let Ok(collection) = self.target.CreateGradientStopCollection(
+                &d2d_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: point(pts[0].0, 0.0),
+                endPoint: point(pts[last].0, 0.0),
+            };
+            if let Ok(brush) = self.target.CreateLinearGradientBrush(&props, None, &collection) {
+                self.target
+                    .DrawGeometry(&path, &brush, width, self.rounded_stroke.as_ref());
+            }
+        }
+    }
+
     pub fn spectrum(
         &self,
         x: f32,

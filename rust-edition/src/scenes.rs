@@ -1,5 +1,5 @@
 use crate::{
-    capture::Signal,
+    capture::{Signal, BINS},
     paint::{blend, rect, Art, Color, Font, Painter, INK, WHITE},
     playback::{Row, Track},
     timing::{Lyrics, Timeline},
@@ -55,6 +55,7 @@ pub struct Frame<'a> {
     pub queue_note: &'a str,
     pub recently_played: bool,
     pub overlay_opacity: f32,
+    pub always_show_queue: bool,
     pub loading: bool,
     pub offline: bool,
     pub thumbnails: &'a [crate::playback::Thumbnail],
@@ -70,16 +71,18 @@ impl Frame<'_> {
     }
 }
 
-fn bands(p: &mut Painter, f: &Frame, color: Color, strength: f32) {
-    let energy = (0.55 * f.signal.bass + 0.25 * f.signal.activity + 0.20 * f.signal.treble)
-        .clamp(0.0, 1.0);
-    let rim = blend(color, WHITE, 0.45);
-    p.perimeter(
-        f.width,
-        f.height,
-        rim,
-        (strength * (0.45 + 2.8 * energy)).clamp(0.0, 0.85),
-    );
+fn bass_rim_level(signal: &Signal) -> f32 {
+    ((signal.bass - 0.22) / 0.78).clamp(0.0, 1.0)
+}
+
+fn draw_timeline_edge_glow(p: &mut Painter, f: &Frame, color: Color) {
+    let bass = bass_rim_level(&f.signal);
+    if bass <= 0.0 {
+        return;
+    }
+    let span = 0.19 + 0.06 * bass;
+    let rim = blend(color, WHITE, 0.30 + 0.24 * bass);
+    p.edge_arc(f.width, f.height, f.edge_phase, span, bass, rim);
 }
 
 fn splash_glows(p: &mut Painter, splashes: &[ClaritySplash]) {
@@ -132,10 +135,8 @@ pub fn scene_backdrop(
         p.glow(w * 0.58, h * 0.42, w * 0.68, h * 0.72, color, 0.18);
     }
     splash_glows(p, splashes);
-    let bump = ((f.signal.bass - 0.36) / 0.64).clamp(0.0, 1.0);
-    if !deep_dark && bump > 0.0 {
-        let rim = blend(color, WHITE, 0.62);
-        p.perimeter(w, h, rim, 0.72 * bump);
+    if !deep_dark {
+        draw_timeline_edge_glow(p, f, color);
     }
 }
 
@@ -262,7 +263,7 @@ pub fn liquid_glass_backdrop(
         if deep_dark { 0.18 } else { 0.24 },
     );
     if !deep_dark {
-        bands(p, f, color, 0.14);
+        draw_timeline_edge_glow(p, f, color);
     }
 }
 
@@ -304,7 +305,151 @@ fn split_bezier(
     ([p0, q0, r0, mid], [mid, r1, q2, p1])
 }
 
+fn wave_sample_y(f: &Frame, u: f32, base_y: f32, s: f32, inst: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let envelope = (u * (1.0 - u) * 4.0).clamp(0.0, 1.0).powf(0.85);
+    let center_sym = 1.0 - (u * 2.0 - 1.0).abs();
+    let band_idx = (((1.0 - center_sym) * 32.0 + u * 8.0) as usize).min(BINS - 1);
+    let bin = (0.50 * f.signal.bins[band_idx]
+        + 0.25 * f.signal.bins[band_idx.saturating_sub(1)]
+        + 0.25 * f.signal.bins[(band_idx + 1).min(BINS - 1)])
+    .clamp(0.0, 1.0);
+    let t = f.motion;
+    let bass = f.signal.bass.clamp(0.0, 1.0);
+    let harmonic = (u * 8.5 - t * 2.7).sin() * 0.54
+        + (u * 15.0 + t * 3.8).sin() * 0.26
+        + (u * 4.2 - t * 1.4).sin() * 0.42;
+    let energy = (0.64 * bass + 0.24 * f.signal.activity + 0.12 * f.signal.treble).clamp(0.0, 1.0);
+    let amp = (8.0 + 42.0 * energy + 32.0 * bass) * s;
+    let bin_push = bin * (14.0 + 28.0 * bass) * s * (u * 11.0 - t * 2.4).cos();
+    base_y + (harmonic * amp + bin_push) * envelope * inst
+}
+
+fn draw_timeline_wave(
+    p: &mut Painter,
+    f: &Frame,
+    color: Color,
+    inst: f32,
+    dot_from: Option<(f32, f32)>,
+) {
+    let inst = inst.clamp(0.0, 1.0);
+    if inst <= 0.01 {
+        return;
+    }
+    let (w, h, s) = (f.width, f.height, f.scale());
+    let base_y = h * 0.515;
+    let x0 = w * 0.04;
+    let x1 = w * 0.96;
+    let span = (x1 - x0).max(1.0);
+    const SEGS: usize = 24;
+    let mut pts = [(0.0_f32, 0.0_f32); SEGS + 1];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let u = i as f32 / SEGS as f32;
+        *pt = (x0 + span * u, wave_sample_y(f, u, base_y, s, inst));
+    }
+
+    let bass = f.signal.bass.clamp(0.0, 1.0);
+    let bass_pop = bass.powf(0.85);
+    let glow_tint = blend(color, WHITE, 0.34 + 0.28 * bass);
+    let stream_head = (f.motion * 0.36).rem_euclid(1.0);
+    let surge_at = |u: f32| -> f32 {
+        let d = (u - stream_head).abs();
+        let wrap_d = d.min(1.0 - d);
+        (-(wrap_d / 0.13).powi(2)).exp()
+    };
+    let end_fade = |u: f32| -> f32 {
+        (u * (1.0 - u) * 4.2).clamp(0.0, 1.0).powf(0.45) * inst
+    };
+
+    let mut outer_stops = [(0.0_f32, glow_tint, 0.0_f32); SEGS + 1];
+    let mut inner_stops = [(0.0_f32, WHITE, 0.0_f32); SEGS + 1];
+    let mut core_stops = [(0.0_f32, WHITE, 0.0_f32); SEGS + 1];
+    for i in 0..=SEGS {
+        let u = i as f32 / SEGS as f32;
+        let fade = end_fade(u);
+        let surge = surge_at(u);
+        outer_stops[i] = (
+            u,
+            glow_tint,
+            ((0.14 + 0.36 * bass_pop + 0.10 * surge) * fade).clamp(0.0, 0.85),
+        );
+        inner_stops[i] = (
+            u,
+            WHITE,
+            ((0.18 + 0.38 * bass_pop + 0.20 * surge) * fade).clamp(0.0, 0.92),
+        );
+        core_stops[i] = (
+            u,
+            WHITE,
+            ((0.76 + 0.24 * surge) * fade).clamp(0.0, 1.0),
+        );
+    }
+    p.smooth_curve_stream(&pts, (16.0 + 18.0 * bass) * s, &outer_stops);
+    p.smooth_curve_stream(&pts, (8.0 + 9.0 * bass) * s, &inner_stops);
+    p.smooth_curve_stream(&pts, (3.2 + 1.2 * bass) * s, &core_stops);
+
+    // Soft bright white stream pulse node skating along the wave curve
+    let sx_head = x0 + span * stream_head;
+    let sy_head = wave_sample_y(f, stream_head, base_y, s, inst);
+    let head_fade = end_fade(stream_head);
+    if head_fade > 0.02 {
+        p.glow(
+            sx_head,
+            sy_head,
+            (48.0 + 36.0 * bass) * s,
+            (22.0 + 18.0 * bass) * s,
+            glow_tint,
+            (0.24 + 0.34 * bass_pop) * head_fade,
+        );
+        p.glow(
+            sx_head,
+            sy_head,
+            (24.0 + 18.0 * bass) * s,
+            (13.0 + 10.0 * bass) * s,
+            WHITE,
+            (0.54 + 0.36 * bass_pop) * head_fade,
+        );
+    }
+
+    // Integrating playhead dot: slides into the flowing wave core and stretches smoothly into light
+    if let Some((cx, cy)) = dot_from {
+        if inst < 0.995 {
+            let mix = inst * inst * (3.0 - 2.0 * inst);
+            let target_x = w * 0.5;
+            let dot_x = cx + (target_x - cx) * mix;
+            let wave_u = ((dot_x - x0) / span).clamp(0.0, 1.0);
+            let target_y = wave_sample_y(f, wave_u, base_y, s, inst);
+            let dot_y = cy + (target_y - cy) * mix;
+            let ring_r = ((7.2 + 1.5 * bass) * s) * (1.0 - mix);
+            p.glow(
+                dot_x,
+                dot_y,
+                (22.0 + 44.0 * mix + 20.0 * bass) * s,
+                ((18.0 + 16.0 * bass) * (1.0 - 0.55 * mix)) * s,
+                WHITE,
+                (0.45 + 0.42 * bass_pop) * (1.0 - mix * 0.65),
+            );
+            if ring_r > 0.6 * s {
+                p.circle(dot_x, dot_y, ring_r, INK, 0.96 * (1.0 - mix));
+                p.ring(
+                    dot_x,
+                    dot_y,
+                    ring_r,
+                    (2.6 + 0.7 * bass) * s * (1.0 - mix * 0.7),
+                    WHITE,
+                    1.0 - mix,
+                );
+            }
+        }
+    }
+}
+
 fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
+    if tl.fade <= 0.01 {
+        scene_backdrop(p, f, color, &[], false);
+        draw_timeline_wave(p, f, color, tl.instrumental, None);
+        return;
+    }
     let (w, h, s) = (f.width, f.height, f.scale());
     let base_y = h * 0.515;
     let word_scale = w * 0.135;
@@ -526,10 +671,13 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         }
     }
 
-    // 3. Music-reactive glowing playhead circle visualizer (blooms and brightens with music)
+    // 3. Music-reactive glowing playhead circle visualizer (morphs smoothly into instrumental wave)
+    if tl.instrumental > 0.01 {
+        draw_timeline_wave(p, f, color, tl.instrumental, Some((cursor_sx, cursor_sy)));
+    }
     let cursor_fade = edge_alpha(cursor_sx);
     let onset = (1.0 - (cur_age / 0.45).clamp(0.0, 1.0)).powi(2);
-    if cursor_fade > 0.01 {
+    if cursor_fade > 0.01 && tl.instrumental < 0.01 {
         let bass = f.signal.bass.clamp(0.0, 1.0);
         let treble = f.signal.treble.clamp(0.0, 1.0);
         let activity = f.signal.activity.clamp(0.0, 1.0);
@@ -674,6 +822,9 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
             );
         } else {
             scene_backdrop(p, f, color, &[], false);
+            if f.track.is_some() {
+                draw_timeline_wave(p, f, color, 1.0, None);
+            }
         }
     } else if index == CONSTELLATION {
         crate::constellation::draw(p, f, color);
@@ -699,7 +850,7 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
         let (x, y) = if index == 0 {
             (f.width * 0.23, f.height * 0.32)
         } else {
-            (f.width * 0.5, f.height * 0.52)
+            (f.width * 0.5, f.height * 0.22)
         };
         let ink = WHITE;
         if !title.is_empty() {

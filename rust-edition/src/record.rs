@@ -119,9 +119,14 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
         light,
         0.54 * treble,
     );
+    let queue_opacity = if f.always_show_queue {
+        1.0
+    } else {
+        f.overlay_opacity
+    };
     p.opacity_group(
         rect(0., h - 290. * s, 440. * s, 290. * s),
-        f.overlay_opacity,
+        queue_opacity,
         |p| queue(p, f, color),
     );
 }

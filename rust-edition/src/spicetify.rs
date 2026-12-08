@@ -1,11 +1,12 @@
 use crate::{
-    playback::{normalized, Artwork, Row, Thumbnail, Track},
+    playback::{normalized, Artwork, RepeatMode, Row, Thumbnail, Track},
     spotify::{self, LiveQueue},
     timing::Position,
 };
 use serde::Deserialize;
 use std::{
     collections::{HashMap, VecDeque},
+    io::ErrorKind,
     net::{Ipv4Addr, TcpListener},
     sync::{Arc, Mutex},
     thread,
@@ -73,6 +74,22 @@ struct Wire {
     progress_ms: u64,
     duration_ms: u64,
     playing: bool,
+    #[serde(default)]
+    shuffle: Option<bool>,
+    #[serde(default)]
+    repeat: Option<u8>,
+    #[serde(default)]
+    volume: Option<f32>,
+    #[serde(default)]
+    liked: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Telemetry {
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
+    pub volume: Option<f32>,
+    pub liked: Option<bool>,
 }
 
 struct Snapshot {
@@ -81,6 +98,7 @@ struct Snapshot {
 }
 
 type Latest = Arc<Mutex<Option<Arc<Snapshot>>>>;
+type Outgoing = Arc<Mutex<VecDeque<String>>>;
 
 #[derive(Default)]
 struct Pictures {
@@ -91,19 +109,59 @@ struct Pictures {
 pub struct Bridge {
     latest: Latest,
     pictures: Arc<Mutex<Pictures>>,
+    outgoing: Outgoing,
 }
 
 impl Bridge {
     pub fn start() -> Option<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).ok()?;
         let latest = Latest::default();
+        let outgoing = Outgoing::default();
         let socket = latest.clone();
-        thread::spawn(move || listen(listener, socket));
+        let out_tx = outgoing.clone();
+        thread::spawn(move || listen(listener, socket, out_tx));
         let pictures = Arc::new(Mutex::new(Pictures::default()));
         let result = pictures.clone();
         let requests = latest.clone();
         thread::spawn(move || pictures_worker(requests, result));
-        Some(Self { latest, pictures })
+        Some(Self {
+            latest,
+            pictures,
+            outgoing,
+        })
+    }
+
+    pub fn send_command(&self, json: &str) {
+        let mut q = self.outgoing.lock().unwrap();
+        if let Some(tag) = ["\"op\":\"volume\"", "\"op\":\"seek\""]
+            .into_iter()
+            .find(|tag| json.contains(tag))
+        {
+            q.retain(|item| !item.contains(tag));
+        }
+        if q.len() >= 32 {
+            q.pop_front();
+        }
+        q.push_back(json.to_owned());
+    }
+
+    pub fn telemetry(&self) -> Option<Telemetry> {
+        let snap = self.snapshot()?;
+        Some(Telemetry {
+            shuffle: snap.wire.shuffle,
+            repeat: match snap.wire.repeat {
+                Some(0) => Some(RepeatMode::Off),
+                Some(1) => Some(RepeatMode::All),
+                Some(2) => Some(RepeatMode::One),
+                _ => None,
+            },
+            volume: snap
+                .wire
+                .volume
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0)),
+            liked: snap.wire.liked,
+        })
     }
 
     fn snapshot(&self) -> Option<Arc<Snapshot>> {
@@ -155,6 +213,8 @@ impl Bridge {
         let pictures = self.pictures.lock().unwrap();
         Some(LiveQueue {
             current: data.wire.current.row(),
+            current_id: None,
+            liked: data.wire.liked,
             rows: queue.iter().map(Entry::row).collect(),
             thumbnails: Arc::new(
                 queue
@@ -171,11 +231,11 @@ impl Bridge {
     }
 }
 
-fn listen(listener: TcpListener, latest: Latest) {
+fn listen(listener: TcpListener, latest: Latest, outgoing: Outgoing) {
     let host = listener.local_addr().ok().map(|addr| addr.to_string());
     for stream in listener.incoming().flatten() {
         if stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_millis(60)))
             .is_err()
             || stream
                 .set_write_timeout(Some(Duration::from_secs(2)))
@@ -217,9 +277,16 @@ fn listen(listener: TcpListener, latest: Latest) {
         let Ok(mut socket) = accepted else {
             continue;
         };
-        while let Ok(message) = socket.read() {
-            match message {
-                Message::Text(text) => {
+        let mut last_rx = Instant::now();
+        loop {
+            while let Some(cmd) = outgoing.lock().unwrap().pop_front() {
+                if socket.send(Message::Text(cmd.into())).is_err() {
+                    break;
+                }
+            }
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    last_rx = Instant::now();
                     if text.as_str() == "null" {
                         *latest.lock().unwrap() = None;
                     } else if let Some(wire) = parse(text.as_str()) {
@@ -229,13 +296,24 @@ fn listen(listener: TcpListener, latest: Latest) {
                         }));
                     }
                 }
-                Message::Close(_) => break,
-                Message::Ping(_) => {
+                Ok(Message::Close(_)) => break,
+                Ok(Message::Ping(_)) => {
+                    last_rx = Instant::now();
                     if socket.flush().is_err() {
                         break;
                     }
                 }
-                _ => {}
+                Ok(_) => {
+                    last_rx = Instant::now();
+                }
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    if last_rx.elapsed() > Duration::from_secs(6) {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
         *latest.lock().unwrap() = None;
@@ -326,10 +404,12 @@ mod tests {
     #[test]
     fn websocket_accepts_player_state_from_the_spotify_origin() {
         let latest = Latest::default();
+        let outgoing = Outgoing::default();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let input = latest.clone();
-        thread::spawn(move || listen(listener, input));
+        let out_tx = outgoing.clone();
+        thread::spawn(move || listen(listener, input, out_tx));
         let url = format!("ws://{addr}{PATH}");
         for origin in ["https://example.org", ORIGIN] {
             let request = tungstenite::ClientRequestBuilder::new(url.parse().unwrap())
@@ -340,10 +420,11 @@ mod tests {
                 continue;
             }
             let (mut socket, _) = socket.unwrap();
-            socket.send(Message::Text(r#"{"current":{"uri":"spotify:track:123","title":"Current","artist":"Artist"},"queue":[{"uri":"spotify:track:456","title":"Next"}],"progress_ms":12500,"duration_ms":90000,"playing":false}"#.into())).unwrap();
+            socket.send(Message::Text(r#"{"current":{"uri":"spotify:track:123","title":"Current","artist":"Artist"},"queue":[{"uri":"spotify:track:456","title":"Next"}],"progress_ms":12500,"duration_ms":90000,"playing":false,"shuffle":true,"repeat":2,"volume":0.65,"liked":true}"#.into())).unwrap();
             let bridge = Bridge {
                 latest: latest.clone(),
                 pictures: Arc::new(Mutex::new(Pictures::default())),
+                outgoing: outgoing.clone(),
             };
             for _ in 0..20 {
                 if bridge.snapshot().is_some() {
@@ -354,6 +435,14 @@ mod tests {
             let track = bridge.track(None).unwrap();
             assert_eq!(track.position.at(Instant::now()), 12.5);
             assert_eq!(bridge.queue().unwrap().rows[0].title, "Next");
+            let tel = bridge.telemetry().unwrap();
+            assert_eq!(tel.shuffle, Some(true));
+            assert_eq!(tel.repeat, Some(RepeatMode::One));
+            assert_eq!(tel.volume, Some(0.65));
+            assert_eq!(tel.liked, Some(true));
+            bridge.send_command(r#"{"op":"volume","value":0.5}"#);
+            let msg = socket.read().unwrap();
+            assert_eq!(msg.to_text().unwrap(), r#"{"op":"volume","value":0.5}"#);
         }
     }
 }

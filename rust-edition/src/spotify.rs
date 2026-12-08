@@ -29,14 +29,21 @@ const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 #[derive(Clone, Default)]
 pub struct LiveQueue {
     pub current: Row,
+    pub current_id: Option<String>,
+    pub liked: Option<bool>,
     pub rows: Vec<Row>,
     pub thumbnails: Arc<Vec<Thumbnail>>,
+}
+
+enum Command {
+    Authorize,
+    SetLiked(String, bool),
 }
 
 type Snapshot = Arc<Mutex<(String, Option<LiveQueue>)>>;
 
 pub struct Connector {
-    begin: SyncSender<()>,
+    begin: SyncSender<Command>,
     snapshot: Snapshot,
 }
 
@@ -48,8 +55,8 @@ impl Connector {
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let (begin, commands) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new((
+        let (begin, commands) = mpsc::sync_channel::<Command>(4);
+        let snapshot: Snapshot = Arc::new(Mutex::new((
             "Select Spotify to link its full queue.".into(),
             None,
         )));
@@ -58,12 +65,25 @@ impl Connector {
             let agent = crate::http_agent();
             let mut token = None;
             let mut artwork = VecDeque::new();
+            let mut liked_cache: Option<(String, bool)> = None;
             loop {
-                let requested = commands.recv_timeout(Duration::from_secs(3)).is_ok();
+                let mut requested_auth = false;
+                let mut like_cmd: Option<(String, bool)> = None;
+                match commands.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Command::Authorize) => requested_auth = true,
+                    Ok(Command::SetLiked(tid, desired)) => like_cmd = Some((tid, desired)),
+                    Err(_) => {}
+                }
+                while let Ok(extra) = commands.try_recv() {
+                    match extra {
+                        Command::Authorize => requested_auth = true,
+                        Command::SetLiked(tid, desired) => like_cmd = Some((tid, desired)),
+                    }
+                }
                 if source.load(Ordering::Relaxed) != Source::Spotify as u8 {
                     continue;
                 }
-                if requested && token.is_none() {
+                if requested_auth && token.is_none() {
                     *target.lock().unwrap() = (
                         "Waiting for Spotify authorization in your browser…".into(),
                         None,
@@ -87,8 +107,33 @@ impl Connector {
                         ("Select Spotify again to reconnect the queue.".into(), None);
                     continue;
                 };
+                if let Some((ref tid, desired)) = like_cmd {
+                    if api_set_liked(&agent, &active.access, tid, desired).is_ok() {
+                        liked_cache = Some((tid.clone(), desired));
+                        if let Some(existing) = &mut target.lock().unwrap().1 {
+                            if existing.current_id.as_deref() == Some(tid.as_str()) {
+                                existing.liked = Some(desired);
+                            }
+                        }
+                    }
+                }
                 match api_queue(&agent, &active.access) {
                     Ok(Some((mut queue, images))) => {
+                        if let Some(tid) = queue.current_id.as_deref() {
+                            if liked_cache
+                                .as_ref()
+                                .is_none_or(|(cached_id, _)| cached_id != tid)
+                            {
+                                if let Ok(state) = api_is_liked(&agent, &active.access, tid) {
+                                    liked_cache = Some((tid.to_owned(), state));
+                                }
+                            }
+                            if let Some((cached_id, state)) = &liked_cache {
+                                if cached_id == tid {
+                                    queue.liked = Some(*state);
+                                }
+                            }
+                        }
                         let cached =
                             |cache: &VecDeque<(String, Option<Arc<image::RgbaImage>>, Instant)>| {
                                 images
@@ -159,8 +204,15 @@ impl Connector {
     }
 
     pub fn authorize(&self) {
-        let _ = self.begin.try_send(());
+        let _ = self.begin.try_send(Command::Authorize);
     }
+
+    pub fn set_liked(&self, track_id: &str, liked: bool) {
+        let _ = self
+            .begin
+            .try_send(Command::SetLiked(track_id.to_owned(), liked));
+    }
+
     pub fn read(&self) -> (String, Option<LiveQueue>) {
         self.snapshot.lock().unwrap().clone()
     }
@@ -233,7 +285,10 @@ fn authorize(id: &str, agent: &ureq::Agent) -> Result<Token, String> {
         ("state", &state),
         ("code_challenge_method", "S256"),
         ("code_challenge", &challenge),
-        ("scope", "user-read-currently-playing"),
+        (
+            "scope",
+            "user-read-currently-playing user-library-read user-library-modify user-read-playback-state user-modify-playback-state",
+        ),
     ]);
     let command: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
     if unsafe {
@@ -385,8 +440,14 @@ fn api_queue(
         .limit(3_500_000)
         .read_json()?;
     Ok(queue_row(&value["currently_playing"]).map(|current| {
+        let current_id = value["currently_playing"]["id"]
+            .as_str()
+            .filter(|id| id.bytes().all(|c| c.is_ascii_alphanumeric()))
+            .map(str::to_owned);
         let mut queue = LiveQueue {
             current,
+            current_id,
+            liked: None,
             ..Default::default()
         };
         let mut images = Vec::new();
@@ -399,6 +460,37 @@ fn api_queue(
         }
         (queue, images)
     }))
+}
+
+fn api_is_liked(agent: &ureq::Agent, token: &str, track_id: &str) -> Result<bool, ureq::Error> {
+    let mut url = Url::parse("https://api.spotify.com/v1/me/tracks/contains").unwrap();
+    url.query_pairs_mut().append_pair("ids", track_id);
+    let flags: Vec<bool> = agent
+        .get(url.as_str())
+        .header("Authorization", format!("Bearer {token}"))
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(4_096)
+        .read_json()?;
+    Ok(flags.first().copied().unwrap_or(false))
+}
+
+fn api_set_liked(
+    agent: &ureq::Agent,
+    token: &str,
+    track_id: &str,
+    liked: bool,
+) -> Result<(), ureq::Error> {
+    let mut url = Url::parse("https://api.spotify.com/v1/me/tracks").unwrap();
+    url.query_pairs_mut().append_pair("ids", track_id);
+    let auth = format!("Bearer {token}");
+    if liked {
+        let _ = agent.put(url.as_str()).header("Authorization", &auth).send_empty()?;
+    } else {
+        let _ = agent.delete(url.as_str()).header("Authorization", &auth).call()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

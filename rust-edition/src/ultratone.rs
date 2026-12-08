@@ -21,7 +21,7 @@ mod wallpaper_video;
 use capture::{Signal, Source};
 use image::RgbaImage;
 use paint::{blend, rect, Font, Painter, Rect, WHITE};
-use playback::{Control, Row, Track};
+use playback::{Control, RepeatMode, Row, Track};
 use scenes::{Frame, TEMPLATES};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,6 +62,7 @@ use windows::{
         },
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
             Shell::{
                 Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
                 ITaskbarList2, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, TaskbarList,
@@ -80,7 +81,7 @@ fn http_agent() -> ureq::Agent {
     http_agent_with_timeout(8)
 }
 
-fn http_agent_with_timeout(seconds: u64) -> ureq::Agent {
+pub(crate) fn http_agent_with_timeout(seconds: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(concat!(
             "Ultratone/",
@@ -98,6 +99,12 @@ fn http_agent_with_timeout(seconds: u64) -> ureq::Agent {
         .into()
 }
 
+const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(600);
+
+fn should_auto_check_update(last_checked: Instant, now: Instant, state: &update::State) -> bool {
+    !state.busy() && now.saturating_duration_since(last_checked) >= AUTO_UPDATE_INTERVAL
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -106,6 +113,7 @@ struct Settings {
     custom_wallpaper: Option<CustomWallpaper>,
     source: Source,
     hardware: bool,
+    always_show_queue: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +124,7 @@ impl Default for Settings {
             custom_wallpaper: None,
             source: Source::Spotify,
             hardware: true,
+            always_show_queue: false,
         }
     }
 }
@@ -156,9 +165,21 @@ enum Action {
     PickWallpaper,
     Source(Source),
     Hardware,
+    QueuePin,
     Update,
     Transport(Control),
+    Shuffle,
+    Repeat,
+    Like,
+    Seek(f64),
+    Volume(f32),
     Credit(usize),
+}
+
+#[derive(Clone, Copy)]
+enum DragTarget {
+    Seek { bar: Rect, duration: f64 },
+    Volume { bar: Rect },
 }
 
 fn overlay_opacity(pointer: Option<(isize, Instant)>, now: Instant) -> f32 {
@@ -176,6 +197,7 @@ struct App {
     settings: Settings,
     update: update::State,
     update_result: Receiver<update::State>,
+    update_checked_at: Instant,
     open: bool,
     focused: bool,
     pointer: Option<(isize, Instant)>,
@@ -184,6 +206,7 @@ struct App {
     capture_status: Arc<Mutex<String>>,
     audio: Signal,
     playback: playback::Latest,
+    transport: playback::Transport,
     controls: SyncSender<Control>,
     queue: Arc<Mutex<queue::Queue>>,
     queue_copy: queue::Queue,
@@ -218,6 +241,19 @@ struct App {
     sample_clock: Position,
     sample_art: Option<Arc<playback::Artwork>>,
     sample_index: usize,
+    sample_shuffle: bool,
+    sample_repeat: RepeatMode,
+    sample_volume: f32,
+    sample_liked: bool,
+    shuffle_override: Option<(bool, Instant)>,
+    repeat_override: Option<(RepeatMode, Instant)>,
+    volume_override: Option<(f32, Instant)>,
+    liked_override: Option<(bool, Instant)>,
+    hud_note: Option<(String, Instant)>,
+    drag: Option<DragTarget>,
+    seek_bar: Option<Rect>,
+    seek_duration: f64,
+    volume_bar: Option<Rect>,
     canvas: Option<Painter>,
     size: (u32, u32),
     hits: Vec<(Rect, Action)>,
@@ -264,12 +300,13 @@ impl App {
         let published = Arc::new(Mutex::new((Signal::default(), now)));
         let capture_status = Arc::new(Mutex::new(String::new()));
         let playback = Arc::new(Mutex::new(None));
-        let (controls, commands) = mpsc::sync_channel(2);
+        let transport = playback::Transport::default();
+        let (controls, commands) = mpsc::sync_channel(8);
         let queue = Arc::new(Mutex::new(queue::Queue::default()));
         let requests = Arc::new(Mutex::new(None));
         let (send, results) = mpsc::sync_channel(3);
         capture::start(source.clone(), published.clone(), capture_status.clone());
-        playback::start(source.clone(), playback.clone(), commands);
+        playback::start(source.clone(), playback.clone(), transport.clone(), commands);
         queue::start(source.clone(), queue.clone());
         let queue_art = queue_art::Lookup::start(directory.join("Queue Art"));
         let wallpaper_video = wallpaper_video::VideoPlayer::start(wallpapers_dir);
@@ -282,6 +319,7 @@ impl App {
             settings,
             update: update::State::Checking,
             update_result: update::check(),
+            update_checked_at: now,
             open: false,
             focused: true,
             pointer: None,
@@ -290,6 +328,7 @@ impl App {
             capture_status,
             audio: Signal::default(),
             playback,
+            transport,
             controls,
             queue,
             queue_copy: queue::Queue::default(),
@@ -329,9 +368,83 @@ impl App {
             },
             sample_art: None,
             sample_index: 0,
+            sample_shuffle: false,
+            sample_repeat: RepeatMode::Off,
+            sample_volume: 0.78,
+            sample_liked: false,
+            shuffle_override: None,
+            repeat_override: None,
+            volume_override: None,
+            liked_override: None,
+            hud_note: None,
+            drag: None,
+            seek_bar: None,
+            seek_duration: 0.0,
+            volume_bar: None,
             canvas: None,
             size: (0, 0),
-            hits: Vec::with_capacity(18),
+            hits: Vec::with_capacity(28),
+        }
+    }
+
+    fn effective_hud_values(&self, now: Instant) -> (bool, RepeatMode, Option<f32>, Option<bool>) {
+        if self.settings.source == Source::Sample {
+            return (
+                self.sample_shuffle,
+                self.sample_repeat,
+                Some(self.sample_volume),
+                Some(self.sample_liked),
+            );
+        }
+        let fresh = |ts: Instant| now.saturating_duration_since(ts) < Duration::from_secs(3);
+        let spicetify = (self.settings.source == Source::Spotify && self.spicetify_active)
+            .then(|| self.spicetify.as_ref().and_then(spicetify::Bridge::telemetry))
+            .flatten();
+        let transport = *self.transport.lock().unwrap();
+        let shuffle = self
+            .shuffle_override
+            .filter(|(_, ts)| fresh(*ts))
+            .map(|(v, _)| v)
+            .or_else(|| spicetify.and_then(|t| t.shuffle))
+            .or(transport.shuffle)
+            .unwrap_or(false);
+        let repeat = self
+            .repeat_override
+            .filter(|(_, ts)| fresh(*ts))
+            .map(|(v, _)| v)
+            .or_else(|| spicetify.and_then(|t| t.repeat))
+            .or(transport.repeat)
+            .unwrap_or(RepeatMode::Off);
+        let volume = self
+            .volume_override
+            .filter(|(_, ts)| fresh(*ts))
+            .map(|(v, _)| v)
+            .or_else(|| spicetify.and_then(|t| t.volume))
+            .or(transport.volume);
+        let liked = self
+            .liked_override
+            .filter(|(_, ts)| fresh(*ts))
+            .map(|(v, _)| v)
+            .or_else(|| spicetify.and_then(|t| t.liked))
+            .or_else(|| {
+                (self.settings.source == Source::Spotify)
+                    .then(|| self.spotify_queue.as_ref().and_then(|q| q.liked))
+                    .flatten()
+            });
+        (shuffle, repeat, volume, liked)
+    }
+
+    fn apply_drag_x(&mut self, drag: DragTarget, x: f32) {
+        match drag {
+            DragTarget::Seek { bar, duration } if duration > 0.25 => {
+                let frac = ((x - bar.left) / (bar.right - bar.left).max(1.0)).clamp(0.0, 1.0);
+                self.act(Action::Seek(duration * f64::from(frac)));
+            }
+            DragTarget::Volume { bar } => {
+                let frac = ((x - bar.left) / (bar.right - bar.left).max(1.0)).clamp(0.0, 1.0);
+                self.act(Action::Volume(frac));
+            }
+            _ => {}
         }
     }
 
@@ -383,6 +496,7 @@ impl App {
         match action {
             Action::Settings => self.open = true,
             Action::Update if !self.update.busy() => {
+                self.update_checked_at = Instant::now();
                 if let update::State::Available(release) = &self.update {
                     self.update_result = update::install(release.clone());
                     self.update = update::State::Downloading;
@@ -420,6 +534,10 @@ impl App {
             Action::Hardware => {
                 self.settings.hardware = !self.settings.hardware;
                 self.canvas = None;
+                self.save();
+            }
+            Action::QueuePin => {
+                self.settings.always_show_queue = !self.settings.always_show_queue;
                 self.save();
             }
             Action::Source(source) if source != self.settings.source => {
@@ -501,9 +619,137 @@ impl App {
                                 ..Default::default()
                             };
                         }
+                        _ => {}
+                    }
+                } else if self.settings.source == Source::Spotify && self.spicetify_active {
+                    if let Some(bridge) = &self.spicetify {
+                        let cmd = match control {
+                            Control::Previous => Some(r#"{"op":"previous"}"#),
+                            Control::Toggle => Some(r#"{"op":"toggle"}"#),
+                            Control::Next => Some(r#"{"op":"next"}"#),
+                            _ => None,
+                        };
+                        if let Some(cmd) = cmd {
+                            bridge.send_command(cmd);
+                        } else {
+                            let _ = self.controls.try_send(control);
+                        }
                     }
                 } else {
                     let _ = self.controls.try_send(control);
+                }
+            }
+            Action::Seek(secs) => {
+                let now = Instant::now();
+                if self.settings.source == Source::Sample {
+                    self.sample_clock = Position {
+                        seconds: secs.rem_euclid(16.0),
+                        observed: now,
+                        playing: self.sample_clock.playing,
+                        rate: 1.0,
+                    };
+                } else {
+                    if let Some(track) = &mut self.track {
+                        let clamped = if track.duration > 0.5 {
+                            secs.clamp(0.0, track.duration)
+                        } else {
+                            secs.max(0.0)
+                        };
+                        track.position = Position {
+                            seconds: clamped,
+                            observed: now,
+                            playing: track.position.playing,
+                            rate: track.position.rate,
+                        };
+                    }
+                    if self.settings.source == Source::Spotify && self.spicetify_active {
+                        if let Some(bridge) = &self.spicetify {
+                            let ms = (secs.max(0.0) * 1000.0).round() as u64;
+                            bridge.send_command(&format!("{{\"op\":\"seek\",\"value\":{ms}}}"));
+                        }
+                    } else {
+                        let _ = self.controls.try_send(Control::Seek(secs));
+                    }
+                }
+            }
+            Action::Shuffle => {
+                let now = Instant::now();
+                if self.settings.source == Source::Sample {
+                    self.sample_shuffle = !self.sample_shuffle;
+                } else {
+                    let next = !self.effective_hud_values(now).0;
+                    self.shuffle_override = Some((next, now));
+                    if self.settings.source == Source::Spotify && self.spicetify_active {
+                        if let Some(bridge) = &self.spicetify {
+                            bridge.send_command(r#"{"op":"shuffle"}"#);
+                        }
+                    } else {
+                        let _ = self.controls.try_send(Control::Shuffle(next));
+                    }
+                }
+            }
+            Action::Repeat => {
+                let now = Instant::now();
+                if self.settings.source == Source::Sample {
+                    self.sample_repeat = self.sample_repeat.next();
+                } else {
+                    let next = self.effective_hud_values(now).1.next();
+                    self.repeat_override = Some((next, now));
+                    if self.settings.source == Source::Spotify && self.spicetify_active {
+                        if let Some(bridge) = &self.spicetify {
+                            bridge.send_command(r#"{"op":"repeat"}"#);
+                        }
+                    } else {
+                        let _ = self.controls.try_send(Control::Repeat(next));
+                    }
+                }
+            }
+            Action::Volume(level) => {
+                let level = level.clamp(0.0, 1.0);
+                let now = Instant::now();
+                if self.settings.source == Source::Sample {
+                    self.sample_volume = level;
+                } else {
+                    self.volume_override = Some((level, now));
+                    let _ = self.controls.try_send(Control::Volume(level));
+                    if self.settings.source == Source::Spotify && self.spicetify_active {
+                        if let Some(bridge) = &self.spicetify {
+                            bridge
+                                .send_command(&format!("{{\"op\":\"volume\",\"value\":{level:.3}}}"));
+                        }
+                    }
+                }
+            }
+            Action::Like => {
+                let now = Instant::now();
+                if self.settings.source == Source::Sample {
+                    self.sample_liked = !self.sample_liked;
+                } else if self.settings.source == Source::Spotify {
+                    let desired = !self.effective_hud_values(now).3.unwrap_or(false);
+                    if self.spicetify_active {
+                        if let Some(bridge) = &self.spicetify {
+                            bridge.send_command(r#"{"op":"like"}"#);
+                            self.liked_override = Some((desired, now));
+                        }
+                    } else if let (Some(connector), Some(tid)) = (
+                        &self.spotify,
+                        self.spotify_queue
+                            .as_ref()
+                            .and_then(|q| q.current_id.as_deref()),
+                    ) {
+                        connector.set_liked(tid, desired);
+                        self.liked_override = Some((desired, now));
+                    } else {
+                        self.hud_note = Some((
+                            "Link Spotify in Settings or Spicetify to save Liked Songs.".into(),
+                            now,
+                        ));
+                    }
+                } else {
+                    self.hud_note = Some((
+                        "Liked Songs sync is only available for Spotify on Windows.".into(),
+                        now,
+                    ));
                 }
             }
         }
@@ -519,6 +765,13 @@ impl App {
             if restart {
                 self.act(Action::Exit);
                 return;
+            }
+        }
+        if should_auto_check_update(self.update_checked_at, now, &self.update) {
+            self.update_checked_at = now;
+            self.update_result = update::check();
+            if !matches!(self.update, update::State::Available(_)) {
+                self.update = update::State::Checking;
             }
         }
         if self.settings.source == Source::Sample {
@@ -666,7 +919,11 @@ impl App {
             self.disc_angle = (self.disc_angle + 0.34 * frame_dt)
                 .rem_euclid(std::f32::consts::TAU);
         }
-        let edge_speed = edge_arc_speed(&self.audio);
+        let edge_speed = if self.settings.template == scenes::TIMELINE {
+            edge_arc_speed_bass(&self.audio)
+        } else {
+            edge_arc_speed(&self.audio)
+        };
         self.edge_phase = (self.edge_phase + frame_dt * edge_speed).rem_euclid(1.0);
         self.last_frame = now;
         let time = self.track.as_ref().map_or(0.0, |track| {
@@ -725,7 +982,15 @@ impl App {
         };
         let motion = now.duration_since(self.start).as_secs_f32();
         self.hits.clear();
-        let overlay_opacity = overlay_opacity(self.pointer, now);
+        let overlay_opacity = if self.drag.is_some() && !self.open {
+            self.pointer = self.pointer.map(|(p, _)| (p, now));
+            1.0
+        } else {
+            overlay_opacity(self.pointer, now)
+        };
+        self.seek_bar = None;
+        self.volume_bar = None;
+        self.seek_duration = 0.0;
         let video_source = self.video_source();
         let wallpaper_frame = self.wallpaper_video.frame(&video_source);
         let custom_image = (self.settings.wallpaper == Wallpaper::Custom)
@@ -765,6 +1030,40 @@ impl App {
                 }));
             &self.queue_thumbnails
         };
+        let hud_snapshot = (overlay_opacity > 0.0 && !self.open)
+            .then(|| {
+                let track = self.track.as_ref()?;
+                let (shuffle, repeat, volume, liked) = self.effective_hud_values(now);
+                let like_supported = match self.settings.source {
+                    Source::Sample => true,
+                    Source::Spotify => {
+                        self.spicetify_active
+                            || self
+                                .spotify_queue
+                                .as_ref()
+                                .and_then(|q| q.current_id.as_ref())
+                                .is_some()
+                            || self.spotify.is_some()
+                    }
+                    _ => false,
+                };
+                let note = self
+                    .hud_note
+                    .as_ref()
+                    .filter(|(_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(3))
+                    .map(|(msg, _)| msg.clone());
+                Some((
+                    track.duration,
+                    track.position.playing,
+                    shuffle,
+                    repeat,
+                    volume,
+                    liked,
+                    like_supported,
+                    note,
+                ))
+            })
+            .flatten();
         let canvas = self.canvas.as_mut().unwrap();
         let f = Frame {
             width,
@@ -780,6 +1079,7 @@ impl App {
             queue_note,
             recently_played,
             overlay_opacity: if self.open { 0.0 } else { overlay_opacity },
+            always_show_queue: self.settings.always_show_queue,
             loading: self.loading,
             offline: self.retry_at.is_some(),
             thumbnails: &self.history_art,
@@ -834,41 +1134,83 @@ impl App {
                     },
                 );
                 self.hits.push((button, Action::Settings));
-                if self.settings.template == 0 {
-                    for (bounds, control) in record::playback_buttons(width, height)
-                        .into_iter()
-                        .zip([Control::Previous, Control::Next])
-                    {
-                        self.hits.push((bounds, Action::Transport(control)));
+                let credits = &self.lyrics.credits;
+                if !credits.is_empty() {
+                    let x = width - 306.0 * s;
+                    let panel_height = (credits.len() as f32 * 23.0 + 10.0) * s;
+                    let y = height - panel_height - 96.0 * s;
+                    canvas.opacity_group(
+                        rect(x - 10.0 * s, y - 2.0 * s, 297.0 * s, panel_height + 4.0 * s),
+                        overlay_opacity,
+                        |canvas| {
+                            canvas.rounded(
+                                rect(x - 9.0 * s, y, 295.0 * s, panel_height),
+                                6.0 * s,
+                                [0.03, 0.02, 0.05],
+                                0.85,
+                            );
+                            for (index, credit) in credits.iter().enumerate() {
+                                let bounds =
+                                    rect(x, y + (5.0 + index as f32 * 23.0) * s, 276.0 * s, 23.0 * s);
+                                canvas.ellipsized(
+                                    &credit.label,
+                                    if index == 0 { Font::Bold } else { Font::Sans },
+                                    11.5 * s,
+                                    bounds.left,
+                                    bounds.top + 11.5 * s,
+                                    276.0 * s,
+                                    WHITE,
+                                    0.91,
+                                );
+                            }
+                        },
+                    );
+                    for (index, credit) in credits.iter().enumerate() {
+                        if credit.url.is_some() {
+                            let bounds =
+                                rect(x, y + (5.0 + index as f32 * 23.0) * s, 276.0 * s, 23.0 * s);
+                            self.hits.push((bounds, Action::Credit(index)));
+                        }
                     }
                 }
+                if let Some((
+                    duration,
+                    playing,
+                    shuffle,
+                    repeat,
+                    volume,
+                    liked,
+                    like_supported,
+                    note,
+                )) = &hud_snapshot
+                {
+                    let hud = HudState {
+                        template: self.settings.template,
+                        elapsed: time,
+                        duration: *duration,
+                        playing: *playing,
+                        shuffle: *shuffle,
+                        repeat: *repeat,
+                        volume: *volume,
+                        liked: *liked,
+                        like_supported: *like_supported,
+                        opacity: overlay_opacity,
+                        note: note.as_deref(),
+                    };
+                    let (mut hud_hits, seek_bar, volume_bar) =
+                        draw_player_hud(canvas, width, height, &hud);
+                    self.hits.append(&mut hud_hits);
+                    self.seek_bar = seek_bar;
+                    self.seek_duration = *duration;
+                    self.volume_bar = volume_bar;
+                }
             }
-            let credits = &self.lyrics.credits;
-            if !credits.is_empty() {
-                let x = width - 306.0 * s;
-                let panel_height = (credits.len() as f32 * 23.0 + 10.0) * s;
-                let y = height - panel_height - 18.0 * s;
-                canvas.rounded(
-                    rect(x - 9.0 * s, y, 295.0 * s, panel_height),
-                    6.0 * s,
-                    [0.03, 0.02, 0.05],
-                    0.85,
-                );
-                for (index, credit) in credits.iter().enumerate() {
-                    let bounds = rect(x, y + (5.0 + index as f32 * 23.0) * s, 276.0 * s, 23.0 * s);
-                    canvas.ellipsized(
-                        &credit.label,
-                        if index == 0 { Font::Bold } else { Font::Sans },
-                        11.5 * s,
-                        bounds.left,
-                        bounds.top + 11.5 * s,
-                        276.0 * s,
-                        WHITE,
-                        0.91,
-                    );
-                    if credit.url.is_some() {
-                        self.hits.push((bounds, Action::Credit(index)));
-                    }
+            if self.settings.template == 0 && (overlay_opacity > 0.0 || self.settings.always_show_queue) {
+                for (bounds, control) in record::playback_buttons(width, height)
+                    .into_iter()
+                    .zip([Control::Previous, Control::Next])
+                {
+                    self.hits.push((bounds, Action::Transport(control)));
                 }
             }
         }
@@ -968,6 +1310,419 @@ fn chip(p: &mut Painter, r: Rect, text: &str, s: f32, selected: f32) {
     );
 }
 
+struct HudState<'a> {
+    template: usize,
+    elapsed: f64,
+    duration: f64,
+    playing: bool,
+    shuffle: bool,
+    repeat: RepeatMode,
+    volume: Option<f32>,
+    liked: Option<bool>,
+    like_supported: bool,
+    opacity: f32,
+    note: Option<&'a str>,
+}
+
+fn format_clock(secs: f64) -> String {
+    let total = if secs.is_finite() && secs >= 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn draw_heart_icon(
+    p: &Painter,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    filled: bool,
+    supported: bool,
+) {
+    let pts = [
+        (cx, cy - 2.6 * s),
+        (cx - 2.6 * s, cy - 5.6 * s),
+        (cx - 6.0 * s, cy - 5.0 * s),
+        (cx - 7.0 * s, cy - 1.6 * s),
+        (cx - 5.2 * s, cy + 2.0 * s),
+        (cx, cy + 6.4 * s),
+        (cx + 5.2 * s, cy + 2.0 * s),
+        (cx + 7.0 * s, cy - 1.6 * s),
+        (cx + 6.0 * s, cy - 5.0 * s),
+        (cx + 2.6 * s, cy - 5.6 * s),
+    ];
+    if filled {
+        p.poly(&pts, [0.99, 0.36, 0.45], 0.96);
+    } else {
+        p.stroke_poly(
+            &pts,
+            1.65 * s,
+            WHITE,
+            if supported { 0.80 } else { 0.36 },
+            true,
+        );
+    }
+}
+
+fn draw_shuffle_icon(p: &Painter, cx: f32, cy: f32, s: f32, active: bool) {
+    let col = if active { TITLE_COLOR } else { WHITE };
+    let al = if active { 0.96 } else { 0.66 };
+    p.stroke_poly(
+        &[
+            (cx - 7.0 * s, cy - 4.0 * s),
+            (cx - 2.5 * s, cy - 4.0 * s),
+            (cx + 2.5 * s, cy + 4.0 * s),
+            (cx + 6.8 * s, cy + 4.0 * s),
+        ],
+        1.6 * s,
+        col,
+        al,
+        false,
+    );
+    p.stroke_poly(
+        &[
+            (cx - 7.0 * s, cy + 4.0 * s),
+            (cx - 2.5 * s, cy + 4.0 * s),
+            (cx + 2.5 * s, cy - 4.0 * s),
+            (cx + 6.8 * s, cy - 4.0 * s),
+        ],
+        1.6 * s,
+        col,
+        al,
+        false,
+    );
+    for ay in [cy - 4.0 * s, cy + 4.0 * s] {
+        p.poly(
+            &[
+                (cx + 4.4 * s, ay - 2.3 * s),
+                (cx + 7.6 * s, ay),
+                (cx + 4.4 * s, ay + 2.3 * s),
+            ],
+            col,
+            al,
+        );
+    }
+    if active {
+        p.circle(cx, cy + 8.5 * s, 1.6 * s, TITLE_COLOR, 0.96);
+    }
+}
+
+fn draw_repeat_icon(p: &mut Painter, cx: f32, cy: f32, s: f32, mode: RepeatMode) {
+    let active = mode != RepeatMode::Off;
+    let col = if active { TITLE_COLOR } else { WHITE };
+    let al = if active { 0.96 } else { 0.66 };
+    p.stroke_poly(
+        &[
+            (cx - 6.5 * s, cy + 0.5 * s),
+            (cx - 6.5 * s, cy - 4.0 * s),
+            (cx + 5.8 * s, cy - 4.0 * s),
+        ],
+        1.6 * s,
+        col,
+        al,
+        false,
+    );
+    p.poly(
+        &[
+            (cx + 3.6 * s, cy - 6.3 * s),
+            (cx + 7.2 * s, cy - 4.0 * s),
+            (cx + 3.6 * s, cy - 1.7 * s),
+        ],
+        col,
+        al,
+    );
+    p.stroke_poly(
+        &[
+            (cx + 6.5 * s, cy - 0.5 * s),
+            (cx + 6.5 * s, cy + 4.0 * s),
+            (cx - 5.8 * s, cy + 4.0 * s),
+        ],
+        1.6 * s,
+        col,
+        al,
+        false,
+    );
+    p.poly(
+        &[
+            (cx - 3.6 * s, cy + 1.7 * s),
+            (cx - 7.2 * s, cy + 4.0 * s),
+            (cx - 3.6 * s, cy + 6.3 * s),
+        ],
+        col,
+        al,
+    );
+    if mode == RepeatMode::One {
+        p.center("1", Font::Bold, 9.0 * s, cx, cy, col, 0.98);
+    }
+    if active {
+        p.circle(cx, cy + 8.5 * s, 1.6 * s, TITLE_COLOR, 0.96);
+    }
+}
+
+fn draw_speaker_icon(p: &Painter, cx: f32, cy: f32, s: f32, volume: f32) {
+    let al = if volume > 0.01 { 0.86 } else { 0.45 };
+    p.poly(
+        &[
+            (cx - 6.2 * s, cy - 2.6 * s),
+            (cx - 2.6 * s, cy - 2.6 * s),
+            (cx + 1.4 * s, cy - 5.6 * s),
+            (cx + 1.4 * s, cy + 5.6 * s),
+            (cx - 2.6 * s, cy + 2.6 * s),
+            (cx - 6.2 * s, cy + 2.6 * s),
+        ],
+        WHITE,
+        al,
+    );
+    if volume > 0.02 {
+        p.stroke_poly(
+            &[
+                (cx + 3.6 * s, cy - 2.6 * s),
+                (cx + 4.8 * s, cy),
+                (cx + 3.6 * s, cy + 2.6 * s),
+            ],
+            1.4 * s,
+            WHITE,
+            0.78,
+            false,
+        );
+        if volume > 0.45 {
+            p.stroke_poly(
+                &[
+                    (cx + 5.8 * s, cy - 4.6 * s),
+                    (cx + 7.5 * s, cy),
+                    (cx + 5.8 * s, cy + 4.6 * s),
+                ],
+                1.4 * s,
+                WHITE,
+                0.78,
+                false,
+            );
+        }
+    } else {
+        p.line(
+            cx + 3.2 * s,
+            cy - 3.2 * s,
+            cx + 7.4 * s,
+            cy + 3.2 * s,
+            1.5 * s,
+            TITLE_COLOR,
+            0.88,
+        );
+    }
+}
+
+fn draw_player_hud(
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    state: &HudState<'_>,
+) -> (Vec<(Rect, Action)>, Option<Rect>, Option<Rect>) {
+    if state.opacity <= 0.01 {
+        return (Vec::new(), None, None);
+    }
+    let s = (w / 1400.0).min(h / 865.0);
+    let mut hits = Vec::with_capacity(8);
+
+    let (pill_left, pill_w) = if state.template == scenes::RECORD {
+        let left_bound = 468.0 * s;
+        let right_bound = w - 24.0 * s;
+        let avail = (right_bound - left_bound).max(320.0 * s);
+        let pw = avail.min(640.0 * s);
+        (left_bound + (avail - pw) * 0.5, pw)
+    } else {
+        let pw = (w - 64.0 * s).max(340.0 * s).min(780.0 * s);
+        ((w - pw) * 0.5, pw)
+    };
+    let pill_h = 70.0 * s;
+    let pill_y = h - pill_h - 18.0 * s;
+    let pill = rect(pill_left, pill_y, pill_w, pill_h);
+    let row1_y = pill_y + 23.0 * s;
+    let row2_y = pill_y + 52.0 * s;
+
+    let vol_track_w = (96.0 * s).min(pill_w * 0.22);
+    let vol_right = pill_left + pill_w - 18.0 * s;
+    let vol_left = vol_right - vol_track_w;
+    let vol_track = rect(vol_left, row1_y - 2.0 * s, vol_track_w, 4.0 * s);
+    let vol_hit = rect(
+        vol_left - 6.0 * s,
+        row1_y - 11.0 * s,
+        vol_track_w + 12.0 * s,
+        22.0 * s,
+    );
+
+    let seek_left = pill_left + 60.0 * s;
+    let seek_right = pill_left + pill_w - 60.0 * s;
+    let seek_w = (seek_right - seek_left).max(60.0 * s);
+    let seek_track = rect(seek_left, row2_y - 2.2 * s, seek_w, 4.4 * s);
+    let seek_hit = rect(
+        seek_left - 4.0 * s,
+        row2_y - 10.0 * s,
+        seek_w + 8.0 * s,
+        20.0 * s,
+    );
+
+    let btn_box = |cx: f32, cy: f32| rect(cx - 16.0 * s, cy - 15.0 * s, 32.0 * s, 30.0 * s);
+    let like_cx = pill_left + 30.0 * s;
+    let include_transport = state.template != scenes::RECORD;
+
+    let mut transport_hits: Vec<(Rect, Action)> = Vec::with_capacity(6);
+    transport_hits.push((btn_box(like_cx, row1_y), Action::Like));
+
+    let (shuffle_cx, prev_cx, play_cx, next_cx, repeat_cx) = if include_transport {
+        let mid = pill_left + pill_w * 0.44;
+        (
+            mid - 74.0 * s,
+            Some(mid - 39.0 * s),
+            Some(mid),
+            Some(mid + 39.0 * s),
+            mid + 74.0 * s,
+        )
+    } else {
+        (pill_left + 72.0 * s, None, None, None, pill_left + 114.0 * s)
+    };
+    transport_hits.push((btn_box(shuffle_cx, row1_y), Action::Shuffle));
+    if let (Some(pcx), Some(tcx), Some(ncx)) = (prev_cx, play_cx, next_cx) {
+        transport_hits.push((btn_box(pcx, row1_y), Action::Transport(Control::Previous)));
+        transport_hits.push((
+            rect(tcx - 18.0 * s, row1_y - 17.0 * s, 36.0 * s, 34.0 * s),
+            Action::Transport(Control::Toggle),
+        ));
+        transport_hits.push((btn_box(ncx, row1_y), Action::Transport(Control::Next)));
+    }
+    transport_hits.push((btn_box(repeat_cx, row1_y), Action::Repeat));
+
+    let group_top = if state.note.is_some() {
+        pill_y - 26.0 * s
+    } else {
+        pill_y - 4.0 * s
+    };
+    let group_area = rect(
+        pill_left - 4.0 * s,
+        group_top,
+        pill_w + 8.0 * s,
+        (pill_y + pill_h + 4.0 * s) - group_top,
+    );
+    let vol_val = state.volume.unwrap_or(0.75).clamp(0.0, 1.0);
+    let progress = if state.duration > 0.25 {
+        (state.elapsed / state.duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    p.opacity_group(group_area, state.opacity, |p| {
+        if let Some(msg) = state.note {
+            p.center(
+                msg,
+                Font::Sans,
+                12.0 * s,
+                pill_left + pill_w * 0.5,
+                pill_y - 14.0 * s,
+                WHITE,
+                0.88,
+            );
+        }
+        p.rounded(pill, 14.0 * s, [0.036, 0.026, 0.056], 0.86);
+        p.outline(pill, 14.0 * s, WHITE, 0.14);
+
+        draw_heart_icon(
+            p,
+            like_cx,
+            row1_y,
+            s,
+            state.liked == Some(true),
+            state.like_supported,
+        );
+        draw_shuffle_icon(p, shuffle_cx, row1_y, s, state.shuffle);
+        draw_repeat_icon(p, repeat_cx, row1_y, s, state.repeat);
+
+        if let (Some(pcx), Some(tcx), Some(ncx)) = (prev_cx, play_cx, next_cx) {
+            // Previous icon
+            p.line(pcx - 5.5 * s, row1_y - 5.0 * s, pcx - 5.5 * s, row1_y + 5.0 * s, 2.0 * s, WHITE, 0.88);
+            p.poly(
+                &[
+                    (pcx + 5.0 * s, row1_y - 5.2 * s),
+                    (pcx - 4.2 * s, row1_y),
+                    (pcx + 5.0 * s, row1_y + 5.2 * s),
+                ],
+                WHITE,
+                0.88,
+            );
+
+            // Play/Pause circular pill button
+            p.circle(tcx, row1_y, 14.5 * s, WHITE, 0.14);
+            p.ring(tcx, row1_y, 14.5 * s, 1.2 * s, WHITE, 0.42);
+            if state.playing {
+                p.rounded(rect(tcx - 4.4 * s, row1_y - 5.2 * s, 3.0 * s, 10.4 * s), 1.0 * s, WHITE, 0.96);
+                p.rounded(rect(tcx + 1.4 * s, row1_y - 5.2 * s, 3.0 * s, 10.4 * s), 1.0 * s, WHITE, 0.96);
+            } else {
+                p.poly(
+                    &[
+                        (tcx - 3.6 * s, row1_y - 5.8 * s),
+                        (tcx + 6.4 * s, row1_y),
+                        (tcx - 3.6 * s, row1_y + 5.8 * s),
+                    ],
+                    WHITE,
+                    0.96,
+                );
+            }
+
+            // Next icon
+            p.poly(
+                &[
+                    (ncx - 5.0 * s, row1_y - 5.2 * s),
+                    (ncx + 4.2 * s, row1_y),
+                    (ncx - 5.0 * s, row1_y + 5.2 * s),
+                ],
+                WHITE,
+                0.88,
+            );
+            p.line(ncx + 5.5 * s, row1_y - 5.0 * s, ncx + 5.5 * s, row1_y + 5.0 * s, 2.0 * s, WHITE, 0.88);
+        }
+
+        // Volume speaker + slider
+        draw_speaker_icon(p, vol_left - 18.0 * s, row1_y, s, vol_val);
+        p.rounded(vol_track, 2.0 * s, WHITE, 0.18);
+        let vol_fill_w = (vol_track_w * vol_val).max(2.0 * s);
+        let fill_col = if state.volume.is_some() { TITLE_COLOR } else { MUTE };
+        p.rounded(rect(vol_left, vol_track.top, vol_fill_w, 4.0 * s), 2.0 * s, fill_col, 0.94);
+        p.circle(vol_left + vol_track_w * vol_val, row1_y, 5.0 * s, WHITE, 0.96);
+
+        // Duration seek bar + timestamps
+        let elapsed_s = format_clock(state.elapsed);
+        let total_s = if state.duration > 0.25 {
+            format_clock(state.duration)
+        } else {
+            "--:--".into()
+        };
+        p.center(&elapsed_s, Font::Mono, 11.0 * s, pill_left + 32.0 * s, row2_y, MUTE, 0.92);
+        p.center(&total_s, Font::Mono, 11.0 * s, pill_left + pill_w - 32.0 * s, row2_y, MUTE, 0.92);
+        p.rounded(seek_track, 2.2 * s, WHITE, 0.18);
+        let seek_fill_w = (seek_w * progress).max(if state.duration > 0.25 { 2.0 * s } else { 0.0 });
+        if seek_fill_w > 0.5 {
+            p.rounded(rect(seek_left, seek_track.top, seek_fill_w, 4.4 * s), 2.2 * s, WHITE, 0.94);
+            let knob_x = seek_left + seek_w * progress;
+            p.glow(knob_x, row2_y, 10.0 * s, 10.0 * s, WHITE, 0.30);
+            p.circle(knob_x, row2_y, 5.2 * s, WHITE, 0.98);
+        }
+    });
+
+    hits.extend(transport_hits);
+    (
+        hits,
+        (state.duration > 0.25).then_some(seek_hit),
+        Some(vol_hit),
+    )
+}
+
 fn option_card(
     p: &mut Painter,
     bounds: Rect,
@@ -1039,16 +1794,16 @@ fn draw_settings(
 ) {
     let s = (w / 1400.0).min(h / 865.0);
     let left = w * 0.5 - 510.0 * s;
-    let top = h * 0.5 - 322.0 * s;
+    let top = h * 0.5 - 356.0 * s;
     p.fill(rect(0.0, 0.0, w, h), [0.025, 0.020, 0.038], 0.85);
     p.rounded(
-        rect(left, top, 1020.0 * s, 644.0 * s),
+        rect(left, top, 1020.0 * s, 712.0 * s),
         17.0 * s,
         [0.062, 0.048, 0.072],
         0.98,
     );
     p.outline(
-        rect(left, top, 1020.0 * s, 644.0 * s),
+        rect(left, top, 1020.0 * s, 712.0 * s),
         17.0 * s,
         TITLE_COLOR,
         0.43,
@@ -1187,19 +1942,46 @@ fn draw_settings(
     );
     p.line(
         x,
-        top + 532.0 * s,
+        top + 528.0 * s,
         left + 982.0 * s,
-        top + 532.0 * s,
+        top + 528.0 * s,
         1.0,
         MUTE,
         0.23,
     );
     p.text(
+        "Keep mini disc & queue",
+        Font::Bold,
+        20.0 * s,
+        x,
+        top + 563.0 * s,
+        WHITE,
+        1.0,
+    );
+    p.text(
+        "Pin the small Record disc and queue card instead of fading with the HUD.",
+        Font::Sans,
+        14.0 * s,
+        x,
+        top + 594.0 * s,
+        MUTE,
+        0.92,
+    );
+    let pin = rect(left + 882.0 * s, top + 549.0 * s, 100.0 * s, 48.0 * s);
+    chip(
+        p,
+        pin,
+        if settings.always_show_queue { "On" } else { "Off" },
+        s,
+        f32::from(settings.always_show_queue),
+    );
+    hits.push((pin, Action::QueuePin));
+    p.text(
         "Hardware acceleration",
         Font::Bold,
         20.0 * s,
         x,
-        top + 573.0 * s,
+        top + 635.0 * s,
         WHITE,
         1.0,
     );
@@ -1215,11 +1997,11 @@ fn draw_settings(
         Font::Sans,
         14.0 * s,
         x,
-        top + 605.0 * s,
+        top + 667.0 * s,
         MUTE,
         0.92,
     );
-    let gpu = rect(left + 882.0 * s, top + 560.0 * s, 100.0 * s, 48.0 * s);
+    let gpu = rect(left + 882.0 * s, top + 622.0 * s, 100.0 * s, 48.0 * s);
     chip(
         p,
         gpu,
@@ -1228,7 +2010,7 @@ fn draw_settings(
         f32::from(settings.hardware),
     );
     hits.push((gpu, Action::Hardware));
-    let button = rect(left + 666.0 * s, top + 560.0 * s, 186.0 * s, 48.0 * s);
+    let button = rect(left + 666.0 * s, top + 622.0 * s, 186.0 * s, 48.0 * s);
     if matches!(update, update::State::Available(_)) {
         flash_chip(p, button, update.label(), s, update_flash_pulse(motion));
     } else {
@@ -1239,7 +2021,7 @@ fn draw_settings(
         Font::Sans,
         12.0 * s,
         left + 620.0 * s,
-        top + 625.0 * s,
+        top + 686.0 * s,
         362.0 * s,
         MUTE,
         0.90,
@@ -1474,13 +2256,49 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             );
         }
         WM_MOUSEMOVE => {
-            if (*app).pointer.is_none_or(|(previous, _)| previous != l.0) {
-                (*app).pointer = Some((l.0, Instant::now()));
-                let _ = InvalidateRect(Some(window), None, false);
+            (*app).pointer = Some((l.0, Instant::now()));
+            if let Some(drag) = (*app).drag {
+                let x = (l.0 as u16 as i16) as f32;
+                (*app).apply_drag_x(drag, x);
+            }
+            let _ = InvalidateRect(Some(window), None, false);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            (*app).pointer = Some((l.0, Instant::now()));
+            let x = (l.0 as u16 as i16) as f32;
+            let y = ((l.0 >> 16) as u16 as i16) as f32;
+            if !(*app).open && (*app).track.is_some() {
+                if let Some(bar) = (*app).seek_bar.filter(|b| inside(*b, x, y)) {
+                    let drag = DragTarget::Seek {
+                        bar,
+                        duration: (*app).seek_duration,
+                    };
+                    (*app).drag = Some(drag);
+                    SetCapture(window);
+                    (*app).apply_drag_x(drag, x);
+                    return LRESULT(0);
+                }
+                if let Some(bar) = (*app).volume_bar.filter(|b| inside(*b, x, y)) {
+                    let drag = DragTarget::Volume { bar };
+                    (*app).drag = Some(drag);
+                    SetCapture(window);
+                    (*app).apply_drag_x(drag, x);
+                    return LRESULT(0);
+                }
             }
             return LRESULT(0);
         }
+        WM_CAPTURECHANGED => {
+            (*app).drag = None;
+        }
         WM_LBUTTONUP => {
+            if let Some(drag) = (*app).drag.take() {
+                let x = (l.0 as u16 as i16) as f32;
+                (*app).apply_drag_x(drag, x);
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             let x = (l.0 as u16 as i16) as f32;
             let y = ((l.0 >> 16) as u16 as i16) as f32;
             let action = (*app)
@@ -1868,6 +2686,12 @@ mod tests {
                 .iter()
                 .any(|(_, action)| matches!(action, Action::Template(t) if *t == template)));
         }
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::QueuePin)));
+        assert!(hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Hardware)));
 
         if let Some(folder) = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from) {
             std::fs::create_dir_all(&folder).unwrap();
@@ -2006,15 +2830,221 @@ mod tests {
             activity: 0.55,
             ..Signal::default()
         });
-        let loud = edge_arc_speed(&Signal {
+        let loud_signal = Signal {
             bass: 0.90,
             treble: 0.80,
             activity: 0.90,
             ..Signal::default()
-        });
+        };
+        let loud = edge_arc_speed(&loud_signal);
         assert!(silent < 0.01 && quiet < 0.015, "quiet edge speed too fast: silent={silent}, quiet={quiet}");
         assert!(medium > quiet * 5.0, "medium music should noticeably speed up edge glow: medium={medium}, quiet={quiet}");
         assert!(loud > quiet * 18.0 && loud > 0.25, "loud music should surge edge glow dynamically: loud={loud}, quiet={quiet}");
+
+        let treble_only = edge_arc_speed_bass(&Signal {
+            bass: 0.0,
+            treble: 0.95,
+            activity: 0.95,
+            ..Signal::default()
+        });
+        let zero = edge_arc_speed_bass(&Signal::default());
+        assert_eq!(treble_only, zero);
+        assert!(edge_arc_speed_bass(&loud_signal) > 0.25);
+    }
+
+    #[test]
+    fn auto_update_checks_every_ten_minutes() {
+        let t0 = Instant::now();
+        assert!(!should_auto_check_update(
+            t0,
+            t0 + Duration::from_secs(599),
+            &update::State::Current
+        ));
+        assert!(should_auto_check_update(
+            t0,
+            t0 + Duration::from_secs(600),
+            &update::State::Current
+        ));
+        assert!(!should_auto_check_update(
+            t0,
+            t0 + Duration::from_secs(700),
+            &update::State::Downloading
+        ));
+    }
+
+    #[test]
+    fn player_hud_layout_and_controls_per_template() {
+        const W: usize = 1280;
+        const H: usize = 720;
+        let mut bits = std::ptr::null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W as i32,
+                biHeight: -(H as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let bitmap =
+            unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .unwrap();
+        let old = unsafe { SelectObject(dc, bitmap.into()) };
+        let mut painter = Painter::for_dc(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            },
+        )
+        .unwrap();
+
+        let outputs = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from);
+        let art = Arc::new(
+            playback::Artwork::decode(include_bytes!("../assets/still-current.webp")).unwrap(),
+        );
+        let track = Track {
+            id: "qa".into(),
+            row: Row {
+                title: "Still Current".into(),
+                artist: "Ultratone Sessions".into(),
+            },
+            album: "Low Light".into(),
+            duration: 215.0,
+            position: Position {
+                seconds: 86.0,
+                observed: Instant::now(),
+                playing: true,
+                rate: 1.0,
+            },
+            spotify: true,
+            art: Some(art),
+            canvas_url: None,
+        };
+        let lyrics = timing::sample_lyrics();
+        let rows = [Row {
+            title: "Glass Signal".into(),
+            artist: "Ultratone Sessions".into(),
+        }];
+
+        for &(template, tag) in &[
+            (scenes::RECORD, "hud-record.png"),
+            (scenes::TIMELINE, "hud-timeline.png"),
+            (scenes::CONSTELLATION, "hud-constellation.png"),
+        ] {
+            let f = Frame {
+                width: W as f32,
+                height: H as f32,
+                time: 11.6,
+                motion: 11.6,
+                disc_angle: 0.4,
+                edge_phase: 0.22,
+                signal: Signal::sample(11.6),
+                track: Some(&track),
+                lyrics: &lyrics,
+                queued: &rows,
+                queue_note: "",
+                recently_played: false,
+                overlay_opacity: 1.0,
+                always_show_queue: false,
+                loading: false,
+                offline: false,
+                thumbnails: &[],
+                queue_thumbnails: &[],
+                wallpaper: Wallpaper::LiquidGlass,
+                wallpaper_frame: None,
+                custom_image: None,
+            };
+            painter.begin([0.022, 0.018, 0.035]);
+            scenes::draw(&mut painter, &f, template);
+            let hud = HudState {
+                template,
+                elapsed: 86.0,
+                duration: 215.0,
+                playing: true,
+                shuffle: true,
+                repeat: RepeatMode::One,
+                volume: Some(0.68),
+                liked: Some(true),
+                like_supported: true,
+                opacity: 1.0,
+                note: None,
+            };
+            let (hits, seek_bar, volume_bar) =
+                draw_player_hud(&mut painter, W as f32, H as f32, &hud);
+            painter.end().unwrap();
+
+            assert!(seek_bar.is_some(), "{tag}: missing seek bar");
+            assert!(volume_bar.is_some(), "{tag}: missing volume slider");
+            assert!(hits.iter().any(|(_, a)| matches!(a, Action::Shuffle)));
+            assert!(hits.iter().any(|(_, a)| matches!(a, Action::Repeat)));
+            assert!(hits.iter().any(|(_, a)| matches!(a, Action::Like)));
+
+            let has_toggle = hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Transport(Control::Toggle)));
+            let has_prev = hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Transport(Control::Previous)));
+            let has_next = hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Transport(Control::Next)));
+            if template == scenes::RECORD {
+                assert!(!has_toggle && !has_prev && !has_next, "Record HUD should omit play/prev/next");
+            } else {
+                assert!(has_toggle && has_prev && has_next, "{tag}: missing play/prev/next buttons");
+            }
+
+            let mut boxes: Vec<Rect> = hits.iter().map(|(r, _)| *r).collect();
+            boxes.extend(seek_bar);
+            boxes.extend(volume_bar);
+            for (i, a) in boxes.iter().enumerate() {
+                assert!(a.left >= 0.0 && a.right <= W as f32);
+                assert!(a.top >= 0.0 && a.bottom <= H as f32);
+                if template == scenes::RECORD {
+                    let s = (W as f32 / 1400.0).min(H as f32 / 865.0);
+                    assert!(a.left >= 445.0 * s, "Record HUD clipped mini-disc area: {}", a.left);
+                }
+                for b in &boxes[i + 1..] {
+                    let overlap =
+                        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+                    assert!(!overlap, "{tag}: overlapping HUD controls");
+                }
+            }
+
+            if let Some(folder) = &outputs {
+                std::fs::create_dir_all(folder).unwrap();
+                let raw = unsafe {
+                    let _ = GdiFlush();
+                    std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4)
+                };
+                let rgb: Vec<u8> = raw
+                    .chunks_exact(4)
+                    .flat_map(|p| [p[2], p[1], p[0]])
+                    .collect();
+                image::save_buffer(
+                    folder.join(tag),
+                    &rgb,
+                    W as u32,
+                    H as u32,
+                    image::ColorType::Rgb8,
+                )
+                .unwrap();
+            }
+        }
+
+        drop(painter);
+        unsafe {
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+        }
     }
 }
 
@@ -2024,6 +3054,11 @@ fn edge_arc_speed(signal: &Signal) -> f32 {
     let energy = (0.55 * bass + 0.35 * activity + 0.10 * signal.treble.clamp(0.0, 1.0))
         .clamp(0.0, 1.0);
     0.006 + 0.24 * bass.powi(2) + 0.12 * energy.powi(2)
+}
+
+fn edge_arc_speed_bass(signal: &Signal) -> f32 {
+    let bass = signal.bass.clamp(0.0, 1.0);
+    0.004 + 0.34 * bass.powi(2)
 }
 
 fn resolve_video_source(

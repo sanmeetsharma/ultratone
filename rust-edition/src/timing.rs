@@ -265,10 +265,19 @@ impl Lyrics {
         if n == 0 {
             let first_start = lines[0].line.words[0].start;
             let lead = first_start - seconds;
-            if lead > 4.0 {
-                return None;
-            }
             let estimated = lines[0].estimated;
+            if lead > 4.0 {
+                return Some(Timeline {
+                    lines,
+                    active_line: 0,
+                    active_word: 0,
+                    progress: 0.0,
+                    focus_line: 0.0,
+                    fade: 0.0,
+                    instrumental: 1.0,
+                    estimated,
+                });
+            }
             let fade = smoothstep((4.0 - lead) / 1.0);
             return Some(Timeline {
                 lines,
@@ -277,6 +286,7 @@ impl Lyrics {
                 progress: 0.0,
                 focus_line: 0.0,
                 fade,
+                instrumental: 1.0 - fade,
                 estimated,
             });
         }
@@ -289,8 +299,9 @@ impl Lyrics {
 
         if long_gap_ahead && seconds > line_end + FADE_HOLD_SECONDS {
             let since_hold = seconds - (line_end + FADE_HOLD_SECONDS);
+            let last_word = line.words.len().saturating_sub(1);
             if since_hold < FADE_OUT_SECONDS {
-                let last_word = line.words.len().saturating_sub(1);
+                let u = smoothstep(since_hold / FADE_OUT_SECONDS);
                 let estimated = lines[idx].estimated;
                 return Some(Timeline {
                     lines,
@@ -298,12 +309,14 @@ impl Lyrics {
                     active_word: last_word,
                     progress: 0.0,
                     focus_line: idx as f32,
-                    fade: 1.0 - smoothstep(since_hold / FADE_OUT_SECONDS),
+                    fade: 1.0 - u,
+                    instrumental: u,
                     estimated,
                 });
             }
             if let Some(next_at) = next_start.filter(|next| *next - seconds <= 2.6) {
                 let lead = next_at - seconds;
+                let fade = smoothstep((2.6 - lead) / 0.9);
                 let estimated = lines[idx + 1].estimated;
                 return Some(Timeline {
                     lines,
@@ -311,11 +324,29 @@ impl Lyrics {
                     active_word: 0,
                     progress: 0.0,
                     focus_line: (idx + 1) as f32,
-                    fade: smoothstep((2.6 - lead) / 0.9),
+                    fade,
+                    instrumental: 1.0 - fade,
                     estimated,
                 });
             }
-            return None;
+            let focus_line = if let Some(next_at) = next_start {
+                let mid_start = line_end + FADE_HOLD_SECONDS + FADE_OUT_SECONDS;
+                let mid_end = (next_at - 2.6).max(mid_start + 0.01);
+                idx as f32 + smoothstep((seconds - mid_start) / (mid_end - mid_start))
+            } else {
+                idx as f32
+            };
+            let estimated = lines[idx].estimated;
+            return Some(Timeline {
+                lines,
+                active_line: idx,
+                active_word: last_word,
+                progress: 0.0,
+                focus_line,
+                fade: 0.0,
+                instrumental: 1.0,
+                estimated,
+            });
         }
 
         let active_word = line
@@ -369,6 +400,7 @@ impl Lyrics {
             progress,
             focus_line,
             fade: 1.0,
+            instrumental: 0.0,
             estimated,
         })
     }
@@ -395,6 +427,7 @@ pub struct Timeline<'a> {
     pub progress: f32,
     pub focus_line: f32,
     pub fade: f32,
+    pub instrumental: f32,
     pub estimated: bool,
 }
 
@@ -1113,7 +1146,15 @@ mod tests {
                 prev_bridge_progress = Some(tl.progress);
             }
             if t > 14.5 && t < 19.2 {
-                assert!(state.is_none(), "long instrumental break should clear cleanly at t={t:.2}");
+                let tl = state
+                    .as_ref()
+                    .expect("long instrumental gap keeps Timeline alive in wave mode");
+                assert!(
+                    tl.fade == 0.0 && tl.instrumental >= 0.99,
+                    "long instrumental break should show full wave at t={t:.2} (fade={}, inst={})",
+                    tl.fade,
+                    tl.instrumental
+                );
                 saw_long_silence = true;
             }
             if let Some(tl) = &state {
