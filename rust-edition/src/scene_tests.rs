@@ -475,6 +475,39 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         "Liquid Glass wallpaper did not animate ({liquid_diff} bytes changed)"
     );
 
+    let gap_lyrics = crate::timing::lrc_with_duration(
+        "[00:01.00]<00:01.00>Follow <00:01.40>the <00:01.80>light<00:02.00>\n[00:09.00]<00:09.00>Again<00:10.00>",
+        12.0,
+    );
+    let [rec_hold, rec_mid_fade, rec_gone] = [2.1_f64, 3.07, 4.0].map(|t| {
+        capture(
+            &Frame {
+                time: t,
+                motion: 1.0,
+                signal: Signal::default(),
+                lyrics: &gap_lyrics,
+                ..base
+            },
+            RECORD,
+        )
+    });
+    let lyric_box_diff = |img: &[u8]| -> u64 {
+        (H / 5..H * 2 / 5)
+            .map(|y| {
+                let row = y * W * 4;
+                (row..row + W * 2 / 5 * 4)
+                    .map(|idx| u64::from(rec_gone[idx].abs_diff(img[idx])))
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let full_dist = lyric_box_diff(&rec_hold);
+    let mid_dist = lyric_box_diff(&rec_mid_fade);
+    assert!(
+        mid_dist > 1_000 && mid_dist < full_dist,
+        "Record lyrics did not slowly fade during sentence gap (mid={mid_dist}, full={full_dist})"
+    );
+
     drop(painter);
     unsafe {
         SelectObject(dc, old);

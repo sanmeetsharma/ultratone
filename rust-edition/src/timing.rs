@@ -151,6 +151,7 @@ impl Lyrics {
         })
     }
 
+    #[cfg(test)]
     pub fn display(&self, seconds: f64) -> Option<(&Line, usize, f32)> {
         self.active(seconds).or_else(|| {
             // Keep the resting pose through brief gaps. The entrance of every next word
@@ -164,6 +165,83 @@ impl Lyrics {
                 .partition_point(|word| word.start <= seconds)
                 .checked_sub(1)?;
             (seconds - line.words[i].end < 0.32).then_some((line, i, 1.0))
+        })
+    }
+
+    pub fn record_at(&self, seconds: f64) -> Option<RecordLyric<'_>> {
+        const FADE_SECONDS: f64 = 1.5;
+        let smooth_fade = |since: f64| -> Option<f32> {
+            if since < 0.0 {
+                return Some(1.0);
+            }
+            if since >= FADE_SECONDS {
+                return None;
+            }
+            let u = (since / FADE_SECONDS).clamp(0.0, 1.0) as f32;
+            Some(1.0 - u * u * (3.0 - 2.0 * u))
+        };
+
+        if let Some((line, word, phase)) = self.active(seconds) {
+            return Some(RecordLyric {
+                line,
+                word,
+                phase,
+                estimated: false,
+                fade: 1.0,
+            });
+        }
+        if let Some((line, word, phase)) = self.estimated_at(seconds) {
+            return Some(RecordLyric {
+                line,
+                word,
+                phase,
+                estimated: true,
+                fade: 1.0,
+            });
+        }
+
+        let word_cand = self
+            .lines
+            .partition_point(|line| line.words[0].start <= seconds)
+            .checked_sub(1)
+            .and_then(|li| {
+                let line = self.lines.get(li)?;
+                let i = line
+                    .words
+                    .partition_point(|w| w.start <= seconds)
+                    .checked_sub(1)?;
+                Some((line, i, line.words[i].end, false, 0.32))
+            });
+        let cue_cand = self
+            .cues
+            .partition_point(|line| line.words[0].start <= seconds)
+            .checked_sub(1)
+            .and_then(|ci| {
+                let line = self.cues.get(ci)?;
+                let last = line.words.len().checked_sub(1)?;
+                Some((line, last, line.words[last].end, true, 0.0))
+            });
+
+        let picked = match (word_cand, cue_cand) {
+            (Some(w), Some(c)) => {
+                if w.0.words[0].start >= c.0.words[0].start {
+                    w
+                } else {
+                    c
+                }
+            }
+            (Some(w), None) => w,
+            (None, Some(c)) => c,
+            (None, None) => return None,
+        };
+        let (line, word, end, estimated, hold) = picked;
+        let fade = smooth_fade(seconds - end - hold)?;
+        Some(RecordLyric {
+            line,
+            word,
+            phase: 1.0,
+            estimated,
+            fade,
         })
     }
 
@@ -264,6 +342,14 @@ impl Lyrics {
             estimated,
         })
     }
+}
+
+pub struct RecordLyric<'a> {
+    pub line: &'a Line,
+    pub word: usize,
+    pub phase: f32,
+    pub estimated: bool,
+    pub fade: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -957,5 +1043,34 @@ mod tests {
         assert_eq!(est.active_line, 1);
         assert_eq!(est.active_word, 1);
         assert!(est.estimated);
+    }
+
+    #[test]
+    fn record_slowly_fades_sentence_gaps_over_one_and_a_half_seconds() {
+        let gap_words = lrc_with_duration(
+            "[00:01.00]<00:01.00>First <00:01.50>line<00:02.00>\n[00:08.00]<00:08.00>Next<00:09.00>",
+            10.0,
+        );
+        // Active & brief 0.32s resting pose hold full opacity.
+        assert_eq!(gap_words.record_at(1.7).unwrap().fade, 1.0);
+        assert_eq!(gap_words.record_at(2.2).unwrap().fade, 1.0);
+        // Slowly fades across 1.5s from 2.32s to 3.82s instead of snapping off.
+        let mid = gap_words.record_at(3.07).unwrap();
+        assert!((mid.fade - 0.5).abs() < 0.02, "expected ~0.5 mid-fade, got {}", mid.fade);
+        assert!(gap_words.record_at(3.75).unwrap().fade > 0.0);
+        assert!(gap_words.record_at(3.85).is_none());
+        // Next sentence returns at full opacity.
+        let next = gap_words.record_at(8.2).unwrap();
+        assert_eq!((next.fade, next.line.text.as_str()), (1.0, "Next"));
+
+        // Estimated line-only cues fade out over 1.5s after cue end as well.
+        let gap_cues = lrc_with_duration(
+            "[00:01.00]Estimated line\n[00:03.00]\n[00:07.00]Later",
+            10.0,
+        );
+        assert_eq!(gap_cues.record_at(2.5).unwrap().fade, 1.0);
+        let cue_mid = gap_cues.record_at(3.75).unwrap();
+        assert!(cue_mid.estimated && (cue_mid.fade - 0.5).abs() < 0.02);
+        assert!(gap_cues.record_at(4.55).is_none());
     }
 }

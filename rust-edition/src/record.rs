@@ -22,17 +22,16 @@ pub fn backdrop(p: &mut Painter, f: &Frame, color: Color) {
     if f.wallpaper == crate::wallpaper::Wallpaper::LiquidGlass {
         let splashes = f
             .lyrics
-            .display(f.time)
-            .or_else(|| f.lyrics.estimated_at(f.time))
-            .map_or(Vec::new(), |(line, word_idx, _phase)| {
-                let age = (f.time - line.words[word_idx].start).max(0.0) as f32;
+            .record_at(f.time)
+            .map_or(Vec::new(), |rec| {
+                let age = (f.time - rec.line.words[rec.word].start).max(0.0) as f32;
                 vec![crate::scenes::ClaritySplash {
                     x: w * 0.199,
                     y: h * 0.30,
                     radius: 175.0 * s,
                     age,
-                    clarity: 0.84,
-                    ripple: (1.0 - age / 0.78).clamp(0.0, 1.0),
+                    clarity: 0.84 * rec.fade,
+                    ripple: (1.0 - age / 0.78).clamp(0.0, 1.0) * rec.fade,
                     tint: color,
                 }]
             });
@@ -350,7 +349,15 @@ fn word_style(roll: u64) -> (Font, bool) {
     }
 }
 
-fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, color: Color) {
+fn words(
+    p: &mut Painter,
+    f: &Frame,
+    line: &Line,
+    active: usize,
+    phase: f32,
+    fade: f32,
+    color: Color,
+) {
     let s = f.scale();
     let width = f.width * 0.29;
     let center = f.width * 0.199;
@@ -411,54 +418,59 @@ fn words(p: &mut Painter, f: &Frame, line: &Line, active: usize, phase: f32, col
         .map(|(_, _, words)| words.len())
         .sum();
     let mut top = f.height * 0.297 - 25.0 * s;
-    for (width, height, words) in rows.iter().skip(page * 3).take(3) {
-        // The visible words grow into their final positions without recentering the line.
-        let y = top + height * 0.50;
-        for (label, font, size, x, outline) in words {
-            if cursor > active {
-                return;
+    let layer_area = rect(
+        (center - width * 0.75).max(0.0),
+        (f.height * 0.297 - 95.0 * s).max(0.0),
+        width * 1.50,
+        f.height * 0.48,
+    );
+    p.opacity_group(layer_area, fade, |p| {
+        for (width, height, words) in rows.iter().skip(page * 3).take(3) {
+            // The visible words grow into their final positions without recentering the line.
+            let y = top + height * 0.50;
+            for (label, font, size, x, outline) in words {
+                if cursor > active {
+                    return;
+                }
+                let is_active = cursor == active;
+                let t = if is_active {
+                    (phase * 4.5).clamp(0.0, 1.0)
+                } else {
+                    1.
+                };
+                let settle = 1. - (1. - t).powi(3);
+                let x = center - width * 0.5 + x;
+                let y = y + (1. - settle) * 5. * s;
+                let ink = blend(WHITE, color, if is_active { 0.18 } else { 0.05 });
+                let alpha = 0.48 + settle * 0.52;
+                if *outline {
+                    p.outlined_word(label, *font, *size, x, y, ink, alpha);
+                } else {
+                    p.text(label, *font, *size, x + s, y + 2. * s, DARK, 0.72 * settle);
+                    p.text(label, *font, *size, x, y, ink, alpha);
+                }
+                cursor += 1;
             }
-            let is_active = cursor == active;
-            let t = if is_active {
-                (phase * 4.5).clamp(0.0, 1.0)
-            } else {
-                1.
-            };
-            let settle = 1. - (1. - t).powi(3);
-            let x = center - width * 0.5 + x;
-            let y = y + (1. - settle) * 5. * s;
-            let ink = blend(WHITE, color, if is_active { 0.18 } else { 0.05 });
-            let alpha = 0.48 + settle * 0.52;
-            if *outline {
-                p.outlined_word(label, *font, *size, x, y, ink, alpha);
-            } else {
-                p.text(label, *font, *size, x + s, y + 2. * s, DARK, 0.72 * settle);
-                p.text(label, *font, *size, x, y, ink, alpha);
-            }
-            cursor += 1;
+            top += height + 7.0 * s;
         }
-        top += height + 7.0 * s;
-    }
+    });
 }
 
 pub fn lyrics(p: &mut Painter, f: &Frame, color: Color) {
-    if let Some((line, word, phase)) = f.lyrics.active(f.time) {
-        words(p, f, line, word, phase, color);
-    } else if let Some((line, word, phase)) = f.lyrics.estimated_at(f.time) {
-        words(p, f, line, word, phase, color);
-        if f.overlay_opacity > 0.0 {
-            p.center(
-                "Estimated word timing",
-                Font::Sans,
-                11. * f.scale(),
-                f.width * 0.199,
-                f.height * 0.242,
-                WHITE,
-                0.75 * f.overlay_opacity,
-            );
-        }
-    } else if let Some((line, word, phase)) = f.lyrics.display(f.time) {
-        words(p, f, line, word, phase, color);
+    let Some(rec) = f.lyrics.record_at(f.time) else {
+        return;
+    };
+    words(p, f, rec.line, rec.word, rec.phase, rec.fade, color);
+    if rec.estimated && f.overlay_opacity > 0.0 {
+        p.center(
+            "Estimated word timing",
+            Font::Sans,
+            11. * f.scale(),
+            f.width * 0.199,
+            f.height * 0.242,
+            WHITE,
+            0.75 * f.overlay_opacity * rec.fade,
+        );
     }
 }
 
