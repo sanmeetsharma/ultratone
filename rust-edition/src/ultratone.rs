@@ -345,28 +345,8 @@ impl App {
     }
 
     fn video_source(&self) -> wallpaper_video::VideoSource {
-        let wants_canvas = self.settings.template != 0
-            || self.settings.wallpaper == Wallpaper::LiquidGlass;
-        if wants_canvas {
-            if let Some(url) = self.track.as_ref().and_then(|t| t.canvas_url.as_ref()) {
-                return wallpaper_video::VideoSource::Canvas(url.clone());
-            }
-        }
-        if self.settings.template != 0 {
-            return wallpaper_video::VideoSource::None;
-        }
-        match self.settings.wallpaper {
-            Wallpaper::Currents => wallpaper_video::VideoSource::Currents,
-            Wallpaper::Custom => match &self.settings.custom_wallpaper {
-                Some(custom) if custom.kind == Some(CustomKind::Video) => {
-                    wallpaper_video::VideoSource::Custom(
-                        self.directory.join("Wallpapers").join(&custom.file),
-                    )
-                }
-                _ => wallpaper_video::VideoSource::None,
-            },
-            Wallpaper::SlowRush | Wallpaper::LiquidGlass => wallpaper_video::VideoSource::None,
-        }
+        let canvas_url = self.track.as_ref().and_then(|t| t.canvas_url.as_deref());
+        resolve_video_source(&self.settings, &self.directory, canvas_url)
     }
 
     fn pick_custom_wallpaper(&mut self) {
@@ -1857,5 +1837,77 @@ mod tests {
         assert!(import_custom_wallpaper(&wallpapers_dir, &empty_file).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_source_follows_wallpaper_across_all_templates() {
+        let dir = PathBuf::from("C:\\tmp\\ultratone-test");
+        let custom_vid = CustomWallpaper {
+            file: "loop.mp4".into(),
+            name: "loop.mp4".into(),
+            kind: Some(CustomKind::Video),
+        };
+        for template in [0, scenes::TIMELINE, scenes::CONSTELLATION] {
+            let slow_rush = Settings {
+                template,
+                wallpaper: Wallpaper::SlowRush,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                resolve_video_source(&slow_rush, &dir, Some("https://cdn/canvas.mp4")),
+                wallpaper_video::VideoSource::None
+            ));
+
+            let currents = Settings {
+                template,
+                wallpaper: Wallpaper::Currents,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                resolve_video_source(&currents, &dir, Some("https://cdn/canvas.mp4")),
+                wallpaper_video::VideoSource::Currents
+            ));
+
+            let custom = Settings {
+                template,
+                wallpaper: Wallpaper::Custom,
+                custom_wallpaper: Some(custom_vid.clone()),
+                ..Settings::default()
+            };
+            assert!(matches!(
+                resolve_video_source(&custom, &dir, Some("https://cdn/canvas.mp4")),
+                wallpaper_video::VideoSource::Custom(path) if path.ends_with("Wallpapers\\loop.mp4")
+            ));
+
+            let liquid = Settings {
+                template,
+                wallpaper: Wallpaper::LiquidGlass,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                resolve_video_source(&liquid, &dir, Some("https://cdn/canvas.mp4")),
+                wallpaper_video::VideoSource::Canvas(url) if url == "https://cdn/canvas.mp4"
+            ));
+        }
+    }
+}
+
+fn resolve_video_source(
+    settings: &Settings,
+    directory: &Path,
+    canvas_url: Option<&str>,
+) -> wallpaper_video::VideoSource {
+    match settings.wallpaper {
+        Wallpaper::LiquidGlass => canvas_url.map_or(wallpaper_video::VideoSource::None, |url| {
+            wallpaper_video::VideoSource::Canvas(url.to_owned())
+        }),
+        Wallpaper::Currents => wallpaper_video::VideoSource::Currents,
+        Wallpaper::Custom => match &settings.custom_wallpaper {
+            Some(custom) if custom.kind == Some(CustomKind::Video) => {
+                wallpaper_video::VideoSource::Custom(directory.join("Wallpapers").join(&custom.file))
+            }
+            _ => wallpaper_video::VideoSource::None,
+        },
+        Wallpaper::SlowRush => wallpaper_video::VideoSource::None,
     }
 }

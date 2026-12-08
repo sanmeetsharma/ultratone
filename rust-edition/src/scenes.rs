@@ -106,6 +106,63 @@ fn bands(p: &mut Painter, f: &Frame, color: Color, strength: f32) {
     }
 }
 
+fn splash_glows(p: &mut Painter, splashes: &[ClaritySplash]) {
+    for splash in splashes.iter().take(4) {
+        let rx = splash.radius * 1.48;
+        let ry = splash.radius * 1.06;
+        let glow_col = blend(splash.tint, WHITE, 0.52);
+        let boost = 1.0 + 0.75 * splash.ripple;
+        if splash.clarity > 0.03 {
+            p.glow(
+                splash.x,
+                splash.y,
+                rx * 0.88,
+                ry * 0.78,
+                glow_col,
+                (0.16 * splash.clarity * boost).clamp(0.0, 0.42),
+            );
+            if splash.ripple > 0.02 {
+                p.glow(
+                    splash.x,
+                    splash.y,
+                    rx * 0.52,
+                    ry * 0.45,
+                    WHITE,
+                    (0.18 * splash.ripple).clamp(0.0, 0.36),
+                );
+            }
+        }
+    }
+}
+
+pub fn scene_backdrop(
+    p: &mut Painter,
+    f: &Frame,
+    color: Color,
+    splashes: &[ClaritySplash],
+    deep_dark: bool,
+) {
+    if f.wallpaper == crate::wallpaper::Wallpaper::LiquidGlass {
+        liquid_glass_backdrop(p, f, color, splashes, deep_dark);
+        return;
+    }
+    let (w, h) = (f.width, f.height);
+    let full = rect(0.0, 0.0, w, h);
+    if p.wallpaper(full, f.motion, f.wallpaper, f.wallpaper_frame, f.custom_image)
+        .is_ok()
+    {
+        p.fill(full, [0.015, 0.012, 0.028], if deep_dark { 0.54 } else { 0.34 });
+    } else {
+        p.glow(w * 0.58, h * 0.42, w * 0.68, h * 0.72, color, 0.18);
+    }
+    splash_glows(p, splashes);
+    let bump = ((f.signal.bass - 0.36) / 0.64).clamp(0.0, 1.0);
+    if !deep_dark && bump > 0.0 {
+        let rim = blend(color, WHITE, 0.62);
+        p.perimeter(w, h, rim, 0.72 * bump);
+    }
+}
+
 pub fn liquid_glass_backdrop(
     p: &mut Painter,
     f: &Frame,
@@ -197,29 +254,8 @@ pub fn liquid_glass_backdrop(
                 }
             });
         }
-        let glow_col = blend(splash.tint, WHITE, 0.52);
-        let boost = 1.0 + 0.75 * splash.ripple;
-        if splash.clarity > 0.03 {
-            p.glow(
-                splash.x,
-                splash.y,
-                rx * 0.88,
-                ry * 0.78,
-                glow_col,
-                (0.16 * splash.clarity * boost).clamp(0.0, 0.42),
-            );
-            if splash.ripple > 0.02 {
-                p.glow(
-                    splash.x,
-                    splash.y,
-                    rx * 0.52,
-                    ry * 0.45,
-                    WHITE,
-                    (0.18 * splash.ripple).clamp(0.0, 0.36),
-                );
-            }
-        }
     }
+    splash_glows(p, splashes);
 
     p.glow(
         w * (0.28 + pan_x * 0.14),
@@ -363,7 +399,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         .iter()
         .position(|n| n.line_idx == tl.active_line && n.word_idx == tl.active_word)
     else {
-        liquid_glass_backdrop(p, f, color, &[], false);
+        scene_backdrop(p, f, color, &[], false);
         return;
     };
 
@@ -432,7 +468,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
             });
         }
     }
-    liquid_glass_backdrop(p, f, color, &splashes, false);
+    scene_backdrop(p, f, color, &splashes, false);
 
     // 1. Track segments (unlit gradient ahead of playhead, luminous white behind)
     for idx in 0..nodes.len().saturating_sub(1) {
@@ -616,7 +652,7 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
             }
         } else if let Some(text) = f.lyrics.line_at(f.time) {
             let s = f.scale();
-            liquid_glass_backdrop(
+            scene_backdrop(
                 p,
                 f,
                 color,
@@ -641,7 +677,7 @@ pub fn draw(p: &mut Painter, f: &Frame, index: usize) {
                 1.,
             );
         } else {
-            liquid_glass_backdrop(p, f, color, &[], false);
+            scene_backdrop(p, f, color, &[], false);
         }
     } else if index == CONSTELLATION {
         crate::constellation::draw(p, f, color);

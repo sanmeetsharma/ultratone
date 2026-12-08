@@ -350,6 +350,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
     );
     let t6_a = capture(
         &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
             time: 11.6,
             motion: 11.6,
             lyrics: &multi_line,
@@ -359,6 +360,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
     );
     let t6_b = capture(
         &Frame {
+            wallpaper: Wallpaper::LiquidGlass,
             time: 12.45,
             motion: 12.45,
             lyrics: &multi_line,
@@ -407,6 +409,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
 
         let constellation_frame = capture(
             &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
                 time: 10.80,
                 motion: 10.80,
                 edge_phase: 0.16,
@@ -423,6 +426,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
 
         let constellation_returned = capture(
             &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
                 time: 11.40,
                 motion: 11.40,
                 edge_phase: 0.16,
@@ -439,6 +443,7 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
 
         let constellation_shifted = capture(
             &Frame {
+                wallpaper: Wallpaper::LiquidGlass,
                 time: 10.75,
                 motion: 10.75,
                 edge_phase: 0.66,
@@ -452,6 +457,137 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             CONSTELLATION,
         );
         save_bgra("template-3-bass-edge.png", &constellation_shifted);
+
+        for (style, tag) in [(TIMELINE, "template-6"), (CONSTELLATION, "template-3")] {
+            let slow_rush = capture(
+                &Frame {
+                    wallpaper: Wallpaper::SlowRush,
+                    time: 11.6,
+                    motion: 11.6,
+                    edge_phase: 0.16,
+                    signal: Signal::sample(11.6),
+                    lyrics: &multi_line,
+                    ..base
+                },
+                style,
+            );
+            save_bgra(&format!("{tag}-slowrush.png"), &slow_rush);
+            let currents = capture(
+                &Frame {
+                    wallpaper: Wallpaper::Currents,
+                    wallpaper_frame: Some(&currents_frames[1]),
+                    time: 11.6,
+                    motion: 11.6,
+                    edge_phase: 0.16,
+                    signal: Signal::sample(11.6),
+                    lyrics: &multi_line,
+                    ..base
+                },
+                style,
+            );
+            save_bgra(&format!("{tag}-currents.png"), &currents);
+            let custom = capture(
+                &Frame {
+                    wallpaper: Wallpaper::Custom,
+                    custom_image: Some(&custom_pic),
+                    time: 11.6,
+                    motion: 11.6,
+                    edge_phase: 0.16,
+                    signal: Signal::sample(11.6),
+                    lyrics: &multi_line,
+                    ..base
+                },
+                style,
+            );
+            save_bgra(&format!("{tag}-custom.png"), &custom);
+        }
+    }
+
+    for (style, name) in [(TIMELINE, "Timeline"), (CONSTELLATION, "Constellation")] {
+        let slow_a = capture(
+            &Frame {
+                wallpaper: Wallpaper::SlowRush,
+                time: 11.6,
+                motion: 8.0,
+                edge_phase: 0.16,
+                lyrics: &multi_line,
+                ..base
+            },
+            style,
+        );
+        let slow_b = capture(
+            &Frame {
+                wallpaper: Wallpaper::SlowRush,
+                time: 11.6,
+                motion: 10.5,
+                edge_phase: 0.16,
+                lyrics: &multi_line,
+                ..base
+            },
+            style,
+        );
+        let slow_diff = slow_a
+            .iter()
+            .zip(&slow_b)
+            .filter(|(a, b)| a.abs_diff(**b) > 8)
+            .count();
+        assert!(
+            slow_diff > 10_000,
+            "{name}: Slow Rush wallpaper did not animate ({slow_diff} bytes changed)"
+        );
+
+        let cur_a = capture(
+            &Frame {
+                wallpaper: Wallpaper::Currents,
+                wallpaper_frame: Some(&currents_frames[0]),
+                time: 11.6,
+                motion: 11.6,
+                edge_phase: 0.16,
+                lyrics: &multi_line,
+                ..base
+            },
+            style,
+        );
+        let cur_b = capture(
+            &Frame {
+                wallpaper: Wallpaper::Currents,
+                wallpaper_frame: Some(&currents_frames[1]),
+                time: 11.6,
+                motion: 11.6,
+                edge_phase: 0.16,
+                lyrics: &multi_line,
+                ..base
+            },
+            style,
+        );
+        let cur_diff = cur_a
+            .iter()
+            .zip(&cur_b)
+            .filter(|(a, b)| a.abs_diff(**b) > 12)
+            .count();
+        assert!(
+            cur_diff > 10_000,
+            "{name}: Currents video wallpaper did not animate ({cur_diff} bytes changed)"
+        );
+
+        let custom_pic_frame = capture(
+            &Frame {
+                wallpaper: Wallpaper::Custom,
+                custom_image: Some(&custom_pic),
+                time: 11.6,
+                motion: 11.6,
+                edge_phase: 0.16,
+                lyrics: &multi_line,
+                ..base
+            },
+            style,
+        );
+        let custom_corner = &custom_pic_frame
+            [((H - 24) * W + (W - 24)) * 4..((H - 24) * W + (W - 24)) * 4 + 4];
+        assert!(
+            custom_corner[0] > custom_corner[2] + 40,
+            "{name}: Custom picture wallpaper did not show blue tint: {custom_corner:?}"
+        );
     }
 
     let edge_top = capture(

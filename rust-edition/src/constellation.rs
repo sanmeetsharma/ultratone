@@ -1,6 +1,6 @@
 use crate::{
     paint::{blend, Color, Font, Painter, INK, WHITE},
-    scenes::{liquid_glass_backdrop, Frame},
+    scenes::{scene_backdrop, Frame},
     timing::Word,
 };
 
@@ -514,7 +514,7 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
         }
     }
 
-    liquid_glass_backdrop(p, f, color, &[], true);
+    scene_backdrop(p, f, color, &[], true);
     draw_border(p, f, hi, pulse);
     if !ghost_nodes.is_empty() {
         draw_sky(p, f, &ghost_nodes, hi, ghost_out, true);
