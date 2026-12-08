@@ -20,7 +20,7 @@ mod wallpaper_video;
 
 use capture::{Signal, Source};
 use image::RgbaImage;
-use paint::{rect, Font, Painter, Rect, WHITE};
+use paint::{blend, rect, Font, Painter, Rect, WHITE};
 use playback::{Control, Row, Track};
 use scenes::{Frame, TEMPLATES};
 use serde::{Deserialize, Serialize};
@@ -810,20 +810,27 @@ impl App {
                 &status,
                 self.wallpaper_error.as_deref(),
                 &self.update,
+                motion,
             );
         } else {
             if overlay_opacity > 0.0 {
                 let button = rect(width - 129.0 * s, 19.0 * s, 109.0 * s, 37.0 * s);
+                let update_ready = matches!(self.update, update::State::Available(_));
+                let pad = if update_ready { 20.0 * s } else { 4.0 * s };
                 canvas.opacity_group(
                     rect(
-                        button.left - 2.,
-                        button.top - 2.,
-                        113. * s + 4.,
-                        37. * s + 4.,
+                        button.left - pad,
+                        (button.top - pad).max(0.0),
+                        109.0 * s + pad * 2.0,
+                        37.0 * s + pad * 2.0,
                     ),
                     overlay_opacity,
                     |canvas| {
-                        chip(canvas, button, "Settings", s, 0.0);
+                        if update_ready {
+                            flash_chip(canvas, button, "Settings", s, update_flash_pulse(motion));
+                        } else {
+                            chip(canvas, button, "Settings", s, 0.0);
+                        }
                     },
                 );
                 self.hits.push((button, Action::Settings));
@@ -900,6 +907,47 @@ const SAMPLE: [&str; 5] = [
     "Quiet Harbor",
     "Blue Interval",
 ];
+
+fn update_flash_pulse(motion: f32) -> f32 {
+    (0.5 - 0.5 * (motion * 5.2).cos()).powf(0.8)
+}
+
+fn flash_chip(p: &mut Painter, r: Rect, text: &str, s: f32, pulse: f32) {
+    let pulse = pulse.clamp(0.0, 1.0);
+    let cx = (r.left + r.right) * 0.5;
+    let cy = (r.top + r.bottom) * 0.5;
+    let rw = r.right - r.left;
+    let rh = r.bottom - r.top;
+    p.glow(
+        cx,
+        cy,
+        rw * (0.64 + 0.14 * pulse),
+        rh * (0.95 + 0.35 * pulse),
+        TITLE_COLOR,
+        0.14 + 0.36 * pulse,
+    );
+    p.rounded(
+        r,
+        7.0 * s,
+        blend([0.165, 0.075, 0.095], [0.49, 0.18, 0.16], pulse),
+        0.98,
+    );
+    p.outline(
+        r,
+        7.0 * s,
+        blend(TITLE_COLOR, WHITE, 0.55 * pulse),
+        0.64 + 0.36 * pulse,
+    );
+    p.center(
+        text,
+        Font::Bold,
+        15.0 * s,
+        cx,
+        cy,
+        blend(TITLE_COLOR, WHITE, 0.45 + 0.55 * pulse),
+        1.0,
+    );
+}
 
 fn chip(p: &mut Painter, r: Rect, text: &str, s: f32, selected: f32) {
     p.rounded(r, 7.0 * s, [0.065, 0.056, 0.080], 0.97);
@@ -987,6 +1035,7 @@ fn draw_settings(
     status: &str,
     wallpaper_error: Option<&str>,
     update: &update::State,
+    motion: f32,
 ) {
     let s = (w / 1400.0).min(h / 865.0);
     let left = w * 0.5 - 510.0 * s;
@@ -1180,13 +1229,11 @@ fn draw_settings(
     );
     hits.push((gpu, Action::Hardware));
     let button = rect(left + 666.0 * s, top + 560.0 * s, 186.0 * s, 48.0 * s);
-    chip(
-        p,
-        button,
-        update.label(),
-        s,
-        f32::from(matches!(update, update::State::Available(_))),
-    );
+    if matches!(update, update::State::Available(_)) {
+        flash_chip(p, button, update.label(), s, update_flash_pulse(motion));
+    } else {
+        chip(p, button, update.label(), s, 0.0);
+    }
     p.capped(
         &update.status(),
         Font::Sans,
@@ -1731,8 +1778,61 @@ mod tests {
             "",
             None,
             &update,
+            0.0,
         );
         painter.end().unwrap();
+
+        let available = update::State::test_available();
+        let mut render_update_chip = |state: &update::State, motion: f32| -> Vec<u8> {
+            let mut h_tmp = Vec::new();
+            painter.begin([0.022, 0.018, 0.035]);
+            draw_settings(
+                &mut painter,
+                &mut h_tmp,
+                &settings,
+                W as f32,
+                H as f32,
+                "",
+                None,
+                state,
+                motion,
+            );
+            painter.end().unwrap();
+            unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts(bits.cast::<u8>(), W * H * 4).to_vec()
+            }
+        };
+        let flash_dim = render_update_chip(&available, 0.0);
+        let flash_bright = render_update_chip(&available, 0.60);
+        let flash_diff = flash_dim
+            .iter()
+            .zip(&flash_bright)
+            .filter(|(a, b)| a.abs_diff(**b) > 15)
+            .count();
+        assert!(
+            flash_diff > 4_000,
+            "Available update button did not flash across motion ({flash_diff} bytes changed)"
+        );
+        let current_a = render_update_chip(&update, 0.0);
+        let current_b = render_update_chip(&update, 0.60);
+        assert_eq!(current_a, current_b, "Up-to-date button should remain static");
+
+        if let Some(folder) = std::env::var_os("ULTRATONE_QA_IMAGES").map(PathBuf::from) {
+            std::fs::create_dir_all(&folder).unwrap();
+            let rgb: Vec<u8> = flash_bright
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect();
+            image::save_buffer(
+                folder.join("settings-update-flash.png"),
+                &rgb,
+                W as u32,
+                H as u32,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
+        }
 
         for (i, (a, _)) in hits.iter().enumerate() {
             assert!(a.left >= 0.0 && a.right <= W as f32 && a.right > a.left);

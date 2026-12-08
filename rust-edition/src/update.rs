@@ -74,6 +74,17 @@ impl State {
     pub fn busy(&self) -> bool {
         matches!(self, Self::Checking | Self::Downloading | Self::Restart)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_available() -> Self {
+        Self::Available(Release {
+            tag: "v9.9.9".into(),
+            asset: "Ultratone-Setup-9.9.9.exe".into(),
+            installer: true,
+            digest: "0".repeat(64),
+            size: 1024,
+        })
+    }
 }
 
 fn version(tag: &str) -> Option<[u64; 4]> {
