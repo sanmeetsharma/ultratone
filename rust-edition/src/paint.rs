@@ -1026,7 +1026,19 @@ impl Painter {
         }
     }
     pub fn star(&mut self, x: f32, y: f32, r: f32, color: Color, alpha: f32) {
-        if alpha <= 0.002 || r <= 0.1 {
+        self.star_scaled(x, y, r, r, color, alpha);
+    }
+
+    pub fn star_scaled(
+        &mut self,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        color: Color,
+        alpha: f32,
+    ) {
+        if alpha <= 0.002 || rx <= 0.1 || ry <= 0.1 {
             return;
         }
         unsafe {
@@ -1055,13 +1067,13 @@ impl Painter {
                 }
             }
             let Some(shape) = &self.star_shape else {
-                self.circle(x, y, r * 0.45, color, alpha);
+                self.circle(x, y, rx.min(ry) * 0.45, color, alpha);
                 return;
             };
             self.brush.SetColor(&rgba(color, alpha));
             self.target.SetTransform(&Matrix3x2 {
-                M11: r,
-                M22: r,
+                M11: rx,
+                M22: ry,
                 M31: x,
                 M32: y,
                 ..identity()

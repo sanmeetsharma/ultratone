@@ -1,6 +1,6 @@
 use crate::{
     paint::{blend, Color, Font, Painter, INK, WHITE},
-    scenes::{liquid_glass_backdrop, ClaritySplash, Frame},
+    scenes::{liquid_glass_backdrop, Frame},
     timing::Word,
 };
 
@@ -371,18 +371,68 @@ fn draw_sky(
         let col = if is_cur { cream } else { hi };
         let twinkle = 0.85 + 0.15 * (f.motion * 3.0 + i as f32 * 1.7).sin();
 
+        let glare = if is_cur && !frozen {
+            if age < 0.15 {
+                ease_out(age / 0.15)
+            } else if age < 0.62 {
+                let ret = ((age - 0.15) / 0.47).clamp(0.0, 1.0);
+                1.0 - (ret * ret * (3.0 - 2.0 * ret))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         if is_cur {
-            p.glow(px, py, 56.0 * k, 56.0 * k, hi, 0.39 * al);
+            let glare_al = alphas[i] * ease_out(age / 0.08) * fade;
+            let rr = r + (7.5 + 1.4 * glare) * k;
+            if glare > 0.01 {
+                let arm_x = r * (1.2 + 5.0 * glare);
+                let arm_y = r * (1.2 + 3.4 * glare);
+                p.glow(
+                    px,
+                    py,
+                    arm_x * 0.96,
+                    (12.0 + 14.0 * glare) * k,
+                    hi,
+                    0.36 * glare * glare_al,
+                );
+                p.glow(
+                    px,
+                    py,
+                    (12.0 + 14.0 * glare) * k,
+                    arm_y * 0.96,
+                    hi,
+                    0.32 * glare * glare_al,
+                );
+                p.glow(
+                    px,
+                    py,
+                    r * (1.6 + 2.5 * glare),
+                    r * (1.6 + 2.5 * glare),
+                    WHITE,
+                    0.66 * glare * glare_al,
+                );
+                let ray_col = blend(col, WHITE, 0.78);
+                let outer_w = r * (0.42 + 0.34 * glare);
+                let inner_w = r * (0.24 + 0.18 * glare);
+                p.star_scaled(px, py, arm_x, outer_w, hi, 0.52 * glare * glare_al);
+                p.star_scaled(px, py, outer_w, arm_y, hi, 0.48 * glare * glare_al);
+                p.star_scaled(px, py, arm_x * 0.94, inner_w, ray_col, 0.94 * glare * glare_al);
+                p.star_scaled(px, py, inner_w, arm_y * 0.94, ray_col, 0.90 * glare * glare_al);
+            } else {
+                p.glow(px, py, 34.0 * k, 34.0 * k, hi, 0.24 * al);
+            }
+            p.ring(px, py, rr, 1.6 * k, col, 0.90 * glare_al.max(al));
         }
 
         if nd.dot && !is_cur {
             p.circle(px, py, r * 0.5 * pop, col, al * twinkle);
         } else {
-            p.star(px, py, r * pop, col, al * twinkle);
-        }
-        if is_cur {
-            let rr = r + (7.0 + 1.5 * (f.motion * 4.0).sin()) * k;
-            p.ring(px, py, rr * pop, 1.6 * k, col, 0.90 * al);
+            let star_al = if is_cur { alphas[i] * ease_out(age / 0.10) * fade } else { al };
+            let star_r = if is_cur { r * (1.0 + 0.14 * glare) } else { r * pop };
+            p.star(px, py, star_r, col, star_al * twinkle);
         }
 
         let font = if is_cur { Font::Bold } else { Font::Sans };
@@ -416,7 +466,6 @@ fn draw_sky(
 
 pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
     let (w, h) = (f.width, f.height);
-    let k = (h / 800.0).max(0.8);
     let hi = hi_color(color);
     let skies = build_skies(f);
     let track_hash = f
@@ -432,7 +481,6 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
     let mut ghost_out = 0.0_f32;
     let mut any_estimated = false;
     let mut pulse = 0.0_f32;
-    let mut splashes = Vec::new();
 
     if let Some(si) = active_sky_idx {
         let sky = &skies[si];
@@ -464,35 +512,9 @@ pub fn draw(p: &mut Painter, f: &Frame, color: Color) {
                 );
             }
         }
-
-        for nd in active_nodes.iter().rev().take(4) {
-            let age = (f.time - nd.born).max(0.0) as f32;
-            if nd.ended.is_some() && age > 1.25 {
-                continue;
-            }
-            let clarity = if nd.ended.is_none() {
-                0.88
-            } else {
-                0.84 * (1.0 - age / 1.25).clamp(0.0, 1.0)
-            };
-            let (px, py) = node_drift(nd, f.motion, 0.0, k);
-            let font_px = h * (0.034 + 0.046 * nd.emph);
-            let tw = p.width(nd.text, Font::Bold, font_px).min(w * 0.34);
-            let (cx, cy) = word_anchor(nd, px, py, 10.0 * k, tw, font_px, k, w, h);
-            let sx = px * 0.38 + cx * 0.62;
-            let sy = py * 0.38 + cy * 0.62;
-            splashes.push(ClaritySplash {
-                x: sx,
-                y: sy,
-                radius: (152.0 + 58.0 * nd.emph) * k,
-                clarity: clarity * 0.85,
-                ripple: (1.0 - age / 0.85).clamp(0.0, 1.0),
-                tint: hi,
-            });
-        }
     }
 
-    liquid_glass_backdrop(p, f, color, &splashes, true);
+    liquid_glass_backdrop(p, f, color, &[], true);
     draw_border(p, f, hi, pulse);
     if !ghost_nodes.is_empty() {
         draw_sky(p, f, &ghost_nodes, hi, ghost_out, true);

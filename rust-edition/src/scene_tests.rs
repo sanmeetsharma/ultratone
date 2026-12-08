@@ -407,12 +407,12 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
 
         let constellation_frame = capture(
             &Frame {
-                time: 10.75,
-                motion: 10.75,
+                time: 10.80,
+                motion: 10.80,
                 edge_phase: 0.16,
                 signal: Signal {
                     bass: 0.86,
-                    ..Signal::sample(10.75)
+                    ..Signal::sample(10.80)
                 },
                 lyrics: &lyrics,
                 ..base
@@ -420,6 +420,22 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
             CONSTELLATION,
         );
         save_bgra("template-3-constellation.png", &constellation_frame);
+
+        let constellation_returned = capture(
+            &Frame {
+                time: 11.40,
+                motion: 11.40,
+                edge_phase: 0.16,
+                signal: Signal {
+                    bass: 0.25,
+                    ..Signal::sample(11.40)
+                },
+                lyrics: &lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        );
+        save_bgra("template-3-returned.png", &constellation_returned);
 
         let constellation_shifted = capture(
             &Frame {
@@ -513,6 +529,39 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
     assert!(
         constellation_diff > 4_000,
         "Constellation did not animate across words ({constellation_diff} bytes changed)"
+    );
+
+    let [glare_peak, glare_returned] = [10.80_f64, 11.40].map(|t| {
+        capture(
+            &Frame {
+                time: t,
+                motion: 10.80,
+                edge_phase: 0.16,
+                signal: Signal::default(),
+                lyrics: &lyrics,
+                ..base
+            },
+            CONSTELLATION,
+        )
+    });
+    let expanded_glare_pixels: usize = (H / 4..H * 3 / 4)
+        .map(|y| {
+            let row = y * W * 4;
+            (0..W)
+                .filter(|x| {
+                    let i = row + x * 4;
+                    let peak = glare_peak[i].max(glare_peak[i + 1]).max(glare_peak[i + 2]);
+                    let ret = glare_returned[i]
+                        .max(glare_returned[i + 1])
+                        .max(glare_returned[i + 2]);
+                    peak > ret.saturating_add(24)
+                })
+                .count()
+        })
+        .sum();
+    assert!(
+        expanded_glare_pixels > 400,
+        "Constellation + glare did not expand and return (glare_pixels={expanded_glare_pixels})"
     );
 
     let liquid_a = capture(
