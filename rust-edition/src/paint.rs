@@ -108,7 +108,7 @@ struct SandWallpaper {
 
 pub enum Art {
     Still,
-    Glass,
+    Blur,
 }
 
 pub struct Painter {
@@ -133,7 +133,7 @@ pub struct Painter {
     disc_brush: Option<ID2D1BitmapBrush>,
     artwork: Option<Arc<Artwork>>,
     cover: Option<ID2D1Bitmap>,
-    glass: Option<ID2D1Bitmap>,
+    blur: Option<ID2D1Bitmap>,
 }
 
 impl Painter {
@@ -229,7 +229,7 @@ impl Painter {
                 disc_brush: None,
                 artwork: None,
                 cover: None,
-                glass: None,
+                blur: None,
             })
         }
     }
@@ -1042,7 +1042,7 @@ impl Painter {
             .cover
             .as_ref()
             .and_then(|bitmap| unsafe { self.target.CreateBitmapBrush(bitmap, None, None).ok() });
-        self.glass = art.and_then(|art| self.bitmap(&art.glass).ok());
+        self.blur = art.and_then(|art| self.bitmap(&art.blur).ok());
     }
     pub fn has_art(&self) -> bool {
         self.cover.is_some()
@@ -1051,7 +1051,7 @@ impl Painter {
     pub fn image(&mut self, art: Art, area: Rect, opacity: f32) {
         let bitmap = match art {
             Art::Still => self.cover.as_ref(),
-            Art::Glass => self.glass.as_ref(),
+            Art::Blur => self.blur.as_ref(),
         };
         if let Some(bitmap) = bitmap {
             self.draw_cover(bitmap, area, opacity);

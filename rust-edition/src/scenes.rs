@@ -95,36 +95,36 @@ fn bands(p: &mut Painter, f: &Frame, color: Color, strength: f32) {
 fn timeline_backdrop(p: &mut Painter, f: &Frame, color: Color) {
     let (w, h) = (f.width, f.height);
     let t = f.motion;
-    let offset = (t * 0.18).sin();
+    let offset = (t * 0.16).sin();
     p.image(
-        Art::Glass,
+        Art::Blur,
         rect(
-            -w * 0.07 + w * 0.028 * offset,
-            -h * 0.075 + (t * 0.11).cos() * h * 0.025,
-            w * 1.14,
-            h * 1.15,
+            -w * 0.05 + w * 0.022 * offset,
+            -h * 0.05 + (t * 0.10).cos() * h * 0.020,
+            w * 1.10,
+            h * 1.10,
         ),
         0.96,
     );
-    p.fill(rect(0.0, 0.0, w, h), [0.022, 0.014, 0.036], 0.40);
+    p.fill(rect(0.0, 0.0, w, h), [0.018, 0.014, 0.032], 0.42);
     p.glow(
-        w * (0.26 + offset * 0.17),
-        h * 0.14,
-        w * 0.46,
-        h * 0.50,
+        w * (0.28 + offset * 0.15),
+        h * 0.16,
+        w * 0.45,
+        h * 0.46,
         WHITE,
-        0.12,
+        0.09,
     );
     p.glow(
-        w * (0.68 - offset * 0.18),
+        w * (0.68 - offset * 0.16),
         h * 0.80,
-        w * 0.55,
-        h * 0.45,
+        w * 0.52,
+        h * 0.42,
         color,
-        0.16,
+        0.14,
     );
-    p.glow(w * 0.50, h * 0.50, w * 0.48, h * 0.52, INK, 0.50);
-    bands(p, f, color, 0.22);
+    p.glow(w * 0.50, h * 0.50, w * 0.48, h * 0.50, INK, 0.42);
+    bands(p, f, color, 0.18);
 }
 
 fn fit(p: &mut Painter, text: &str, font: Font, size: f32, max: f32) -> f32 {
@@ -133,11 +133,11 @@ fn fit(p: &mut Painter, text: &str, font: Font, size: f32, max: f32) -> f32 {
 }
 
 const SPECTRUM: [Color; 5] = [
-    [0.32, 0.74, 1.00], // vivid sky cyan
-    [0.25, 0.92, 0.56], // bright emerald green
-    [0.98, 0.80, 0.24], // warm amber gold
-    [0.99, 0.36, 0.50], // coral rose red
-    [0.70, 0.44, 1.00], // electric violet
+    [0.24, 0.72, 1.00], // vivid sky blue
+    [0.22, 0.94, 0.50], // neon emerald green
+    [0.98, 0.82, 0.20], // golden yellow
+    [1.00, 0.34, 0.46], // coral rose / red
+    [0.74, 0.40, 1.00], // electric violet
 ];
 
 fn lerp_pt(a: (f32, f32), b: (f32, f32), t: f32) -> (f32, f32) {
@@ -198,9 +198,9 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         let delta = li as f32 - tl.focus_line;
         let line_y = base_y
             + if delta >= 0.0 {
-                -delta.min(1.8) * (h * 0.115)
+                -delta.min(1.8) * (h * 0.138)
             } else {
-                (-delta).min(1.8) * (h * 0.155)
+                (-delta).min(1.8) * (h * 0.165)
             };
         for (wi, word) in entry.line.words.iter().enumerate() {
             let word_width = p.width(&word.text, Font::Sans, base_font).min(w * 0.22);
@@ -215,7 +215,7 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
                 };
                 world_x += step;
             }
-            let hue = blend(SPECTRUM[global_idx % SPECTRUM.len()], color, 0.08);
+            let hue = blend(SPECTRUM[global_idx % SPECTRUM.len()], color, 0.04);
             nodes.push(Node {
                 line_idx: li,
                 word_idx: wi,
@@ -294,45 +294,45 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
 
         if a.line_idx == b.line_idx {
             if idx < act_idx {
-                p.gradient_line(a_pt, b_pt, 6.2 * s, WHITE, alpha_a * 0.16, WHITE, alpha_b * 0.16);
-                p.gradient_line(a_pt, b_pt, 2.8 * s, WHITE, alpha_a, WHITE, alpha_b);
+                p.gradient_line(a_pt, b_pt, 7.2 * s, WHITE, alpha_a * 0.18, WHITE, alpha_b * 0.18);
+                p.gradient_line(a_pt, b_pt, 3.1 * s, WHITE, alpha_a, WHITE, alpha_b);
             } else if idx > act_idx {
-                p.gradient_line(a_pt, b_pt, 2.6 * s, a.color, alpha_a, b.color, alpha_b);
+                p.gradient_line(a_pt, b_pt, 3.0 * s, a.color, alpha_a, b.color, alpha_b);
             } else {
                 let mid = (cursor_sx, cursor_sy);
                 let split_col = blend(a.color, b.color, tl.progress);
                 if tl.progress > 0.005 {
-                    p.gradient_line(a_pt, mid, 6.2 * s, WHITE, alpha_a * 0.18, WHITE, alpha_a * 0.22);
-                    p.gradient_line(a_pt, mid, 2.8 * s, WHITE, alpha_a, WHITE, alpha_b.max(alpha_a));
+                    p.gradient_line(a_pt, mid, 7.2 * s, WHITE, alpha_a * 0.18, WHITE, alpha_a * 0.22);
+                    p.gradient_line(a_pt, mid, 3.1 * s, WHITE, alpha_a, WHITE, alpha_b.max(alpha_a));
                 }
                 if tl.progress < 0.995 {
-                    p.gradient_line(mid, b_pt, 2.6 * s, split_col, alpha_a.max(alpha_b), b.color, alpha_b);
+                    p.gradient_line(mid, b_pt, 3.0 * s, split_col, alpha_a.max(alpha_b), b.color, alpha_b);
                 }
             }
         } else {
             let (c1, c2) = bridge_controls(a_pt, b_pt);
             if idx < act_idx {
-                p.bezier(a_pt, c1, c2, b_pt, 6.0 * s, WHITE, alpha_a * 0.15, WHITE, alpha_b * 0.15);
-                p.bezier(a_pt, c1, c2, b_pt, 2.8 * s, WHITE, alpha_a, WHITE, alpha_b);
+                p.bezier(a_pt, c1, c2, b_pt, 7.2 * s, WHITE, alpha_a * 0.16, WHITE, alpha_b * 0.16);
+                p.bezier(a_pt, c1, c2, b_pt, 3.1 * s, WHITE, alpha_a, WHITE, alpha_b);
             } else if idx > act_idx {
-                p.bezier(a_pt, c1, c2, b_pt, 2.6 * s, a.color, alpha_a, b.color, alpha_b);
+                p.bezier(a_pt, c1, c2, b_pt, 3.0 * s, a.color, alpha_a, b.color, alpha_b);
             } else {
                 let (left_seg, right_seg) = split_bezier(a_pt, c1, c2, b_pt, tl.progress);
                 let split_col = blend(a.color, b.color, tl.progress);
                 if tl.progress > 0.005 {
                     p.bezier(
                         left_seg[0], left_seg[1], left_seg[2], left_seg[3],
-                        6.0 * s, WHITE, alpha_a * 0.16, WHITE, alpha_a * 0.20,
+                        7.2 * s, WHITE, alpha_a * 0.17, WHITE, alpha_a * 0.21,
                     );
                     p.bezier(
                         left_seg[0], left_seg[1], left_seg[2], left_seg[3],
-                        2.8 * s, WHITE, alpha_a, WHITE, alpha_a.max(alpha_b),
+                        3.1 * s, WHITE, alpha_a, WHITE, alpha_a.max(alpha_b),
                     );
                 }
                 if tl.progress < 0.995 {
                     p.bezier(
                         right_seg[0], right_seg[1], right_seg[2], right_seg[3],
-                        2.6 * s, split_col, alpha_a.max(alpha_b), b.color, alpha_b,
+                        3.0 * s, split_col, alpha_a.max(alpha_b), b.color, alpha_b,
                     );
                 }
             }
@@ -349,12 +349,12 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         if fade <= 0.01 {
             continue;
         }
-        if idx < act_idx || (idx == act_idx && tl.progress > 0.02) {
+        if idx < act_idx || (idx == act_idx && tl.progress > 0.22) {
             p.glow(x, node.y, 11.0 * s, 11.0 * s, WHITE, 0.16 * fade);
-            p.circle(x, node.y, 4.4 * s, WHITE, 0.94 * fade);
+            p.circle(x, node.y, 4.4 * s, WHITE, 0.95 * fade);
         } else if idx > act_idx {
-            p.circle(x, node.y, 4.6 * s, INK, 0.96 * fade);
-            p.ring(x, node.y, 4.6 * s, 2.0 * s, node.color, 0.95 * fade);
+            p.circle(x, node.y, 4.8 * s, INK, 0.96 * fade);
+            p.ring(x, node.y, 4.8 * s, 2.1 * s, node.color, 0.98 * fade);
         }
     }
 
@@ -362,9 +362,9 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
     let cursor_fade = edge_alpha(cursor_sx);
     if cursor_fade > 0.01 {
         let pulse = 1.0 - tl.progress * 0.25;
-        p.glow(cursor_sx, cursor_sy, 25.0 * s, 25.0 * s, WHITE, 0.45 * pulse * cursor_fade);
-        p.circle(cursor_sx, cursor_sy, 6.8 * s, INK, 0.96 * cursor_fade);
-        p.ring(cursor_sx, cursor_sy, 6.8 * s, 2.5 * s, WHITE, cursor_fade);
+        p.glow(cursor_sx, cursor_sy, 26.0 * s, 26.0 * s, WHITE, 0.48 * pulse * cursor_fade);
+        p.circle(cursor_sx, cursor_sy, 7.2 * s, INK, 0.96 * cursor_fade);
+        p.ring(cursor_sx, cursor_sy, 7.2 * s, 2.7 * s, WHITE, cursor_fade);
     }
 
     // 4. Crisp word labels aligned cleanly underneath each node
@@ -381,15 +381,15 @@ fn timeline(p: &mut Painter, f: &Frame, tl: &Timeline, color: Color) {
         let same_line = node.line_idx == tl.active_line;
         let passed = idx < act_idx;
         let (font, target_size, text_alpha, shadow_alpha) = if active {
-            (Font::Bold, 27.5 * s, 1.0, 0.72)
+            (Font::Bold, 28.0 * s, 1.0, 0.72)
         } else if same_line && passed {
-            (Font::Sans, 24.0 * s, 0.88, 0.58)
+            (Font::Sans, 24.5 * s, 0.90, 0.58)
         } else if same_line {
-            (Font::Sans, 24.0 * s, 0.56, 0.45)
+            (Font::Sans, 24.5 * s, 0.58, 0.45)
         } else {
-            (Font::Sans, 22.5 * s, 0.40, 0.34)
+            (Font::Sans, 23.0 * s, 0.42, 0.34)
         };
-        let label_y = node.y + 31.0 * s;
+        let label_y = node.y + 30.0 * s;
         let size = fit(p, node.text, font, target_size, w * 0.24);
         if active {
             p.glow(x, label_y, node.width * 0.65 + 16.0 * s, 22.0 * s, WHITE, 0.14 * fade);

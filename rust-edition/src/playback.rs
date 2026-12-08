@@ -51,7 +51,7 @@ pub struct Track {
 
 pub struct Artwork {
     pub still: RgbaImage,
-    pub glass: RgbaImage,
+    pub blur: RgbaImage,
     pub color: [f32; 3],
 }
 
@@ -100,43 +100,12 @@ impl Artwork {
                 cover.into_rgba8()
             }
         };
-        let glass = Self::glass_surface(&still);
+        let blur = image::imageops::blur(&image::imageops::thumbnail(&still, 256, 256), 11.0);
         let color = Self::palette(&still);
         Some(Self {
             still,
-            glass,
+            blur,
             color,
-        })
-    }
-
-    fn glass_surface(still: &RgbaImage) -> RgbaImage {
-        // Refract a continuous surface once per cover. The renderer can then move one bitmap
-        // without tearing the cover into independently moving strips.
-        let base = image::imageops::blur(&image::imageops::thumbnail(still, 512, 512), 2.2);
-        let (w, h) = base.dimensions();
-        let waves: Vec<_> = (0..w)
-            .map(|x| {
-                let u = x as f32 / w as f32;
-                ((u * 8.4 - 1.1).sin() * 0.075, (u * 5.1).cos() * 0.048)
-            })
-            .collect();
-        RgbaImage::from_fn(w, h, |x, y| {
-            let (bend, curve) = waves[x as usize];
-            let v = y as f32 / h as f32;
-            let ridge = v - 0.47 - bend * 2.8 - (x as f32 / w as f32 - 0.5) * 0.57;
-            let slope = ridge / (ridge * ridge + 0.0016).sqrt();
-            let sx = (x as f32 + w as f32 * (curve + 0.041 * slope))
-                .round()
-                .clamp(0., (w - 1) as f32) as u32;
-            let sy = (y as f32 + h as f32 * (bend - 0.075 * slope))
-                .round()
-                .clamp(0., (h - 1) as f32) as u32;
-            let mut pixel = *base.get_pixel(sx, sy);
-            let light = (1. - (ridge.abs() / 0.021).min(1.)).powi(2) * 0.10;
-            for channel in &mut pixel.0[..3] {
-                *channel = (*channel as f32 * (1. - light) + 255. * light) as u8;
-            }
-            pixel
         })
     }
 
@@ -543,7 +512,7 @@ fn catalog_identity(row: &Row) -> Row {
     }
 }
 
-fn strip_feature_tags(title: &str) -> &str {
+pub(crate) fn strip_feature_tags(title: &str) -> &str {
     let mut current = title.trim();
     while let Some(at) = current.rfind(['(', '[']) {
         let inner = current[at..]
@@ -579,7 +548,7 @@ fn lead_credit(artist: &str) -> &str {
         .trim()
 }
 
-fn primary_artist(artist: &str) -> &str {
+pub(crate) fn primary_artist(artist: &str) -> &str {
     let lead = lead_credit(artist);
     if let Some((head, tail)) = lead.split_once(',') {
         let after = tail.trim_start().to_ascii_lowercase();
@@ -590,7 +559,7 @@ fn primary_artist(artist: &str) -> &str {
     lead
 }
 
-fn title_match(item_title: &str, track_title: &str) -> Option<u8> {
+pub(crate) fn title_match(item_title: &str, track_title: &str) -> Option<u8> {
     let exact_item = normalized(item_title);
     let exact_track = normalized(track_title);
     if exact_track.is_empty() {
@@ -604,7 +573,7 @@ fn title_match(item_title: &str, track_title: &str) -> Option<u8> {
     (!core_track.is_empty() && core_item == core_track).then_some(1)
 }
 
-fn artist_match(item_artist: &str, track_artist: &str) -> Option<u8> {
+pub(crate) fn artist_match(item_artist: &str, track_artist: &str) -> Option<u8> {
     let exact_track = normalized(track_artist);
     if exact_track.is_empty() {
         return Some(0);
@@ -934,6 +903,7 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
     thread::spawn(move || {
         let agent = crate::http_agent();
         let mut spicy = crate::spicy::Provider::from_env();
+        let mut lyricsplus = crate::lyricsplus::Provider::new();
         let mut cache: VecDeque<(String, f64, Arc<Lyrics>, Instant)> = VecDeque::new();
         loop {
             let next = latest.lock().unwrap().take();
@@ -966,8 +936,17 @@ pub fn lyric_worker(folder: PathBuf, latest: LyricRequests, results: SyncSender<
                     if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
                         && !track.row.artist.is_empty()
                     {
+                        if let Some(plus) = lyricsplus.lyrics(&agent, &track) {
+                            if !plus.lines.is_empty() || found.is_none() {
+                                found = Some(plus);
+                            }
+                        }
+                    }
+                    if found.as_ref().is_none_or(|lyrics| lyrics.lines.is_empty())
+                        && !track.row.artist.is_empty()
+                    {
                         let catalog = online_lyrics(&agent, &track);
-                        retry = catalog.is_err();
+                        retry = catalog.is_err() && found.is_none();
                         if let Ok(catalog) = catalog {
                             if found.is_none() || !catalog.lines.is_empty() {
                                 found = Some(catalog);

@@ -337,20 +337,56 @@ fn all_templates_draw_moving_frames_after_twelve_seconds() {
         timeline_lrc_diff > 4_000,
         "Timeline did not animate LRCLIB estimated word timing ({timeline_lrc_diff} bytes changed)"
     );
+    let multi_line = crate::timing::lrc_with_duration(
+        concat!(
+            "[00:08.00]<00:08.00>Baby <00:08.60>Ah\n",
+            "[00:10.00]<00:10.00>You <00:10.35>Talking <00:10.80>Money <00:11.20>Need <00:11.55>A <00:11.95>Hearing <00:12.40>Aid\n",
+            "[00:13.20]<00:13.20>You <00:13.55>Talking <00:13.95>'bout <00:14.35>Me <00:14.70>I <00:15.00>Don't <00:15.35>See <00:15.70>The <00:16.10>Shade\n",
+        ),
+        20.0,
+    );
+    let t6_a = capture(
+        &Frame {
+            time: 11.6,
+            motion: 11.6,
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let t6_b = capture(
+        &Frame {
+            time: 12.45,
+            motion: 12.45,
+            lyrics: &multi_line,
+            ..base
+        },
+        TIMELINE,
+    );
+    let t6_diff = t6_a
+        .iter()
+        .zip(&t6_b)
+        .filter(|(a, b)| a.abs_diff(**b) > 12)
+        .count();
+    assert!(
+        t6_diff > 4_000,
+        "Multi-line Template 6 Timeline did not animate ({t6_diff} bytes changed)"
+    );
     if let Some(folder) = &outputs {
         std::fs::create_dir_all(folder).unwrap();
-        let rgb: Vec<u8> = video_two
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0]])
-            .collect();
-        image::save_buffer(
-            folder.join("template-1-currents.png"),
-            &rgb,
-            W as u32,
-            H as u32,
-            image::ColorType::Rgb8,
-        )
-        .unwrap();
+        let save_bgra = |name: &str, buf: &[u8]| {
+            let rgb: Vec<u8> = buf.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+            image::save_buffer(
+                folder.join(name),
+                &rgb,
+                W as u32,
+                H as u32,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
+        };
+        save_bgra("template-1-currents.png", &video_two);
+        save_bgra("template-6-preview.png", &t6_a);
     }
 
     drop(painter);

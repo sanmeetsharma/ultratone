@@ -49,6 +49,21 @@ impl Lyrics {
         }
     }
 
+    pub(crate) fn set_raw_cues(&mut self, cues: Vec<(f64, f64, String)>, duration: f64) {
+        self.cues = finish_cues(cues, duration);
+    }
+
+    pub(crate) fn cues_only(
+        cues: Vec<(f64, f64, String)>,
+        duration: f64,
+        credits: Vec<Credit>,
+    ) -> Self {
+        let mut lyrics = Self::default();
+        lyrics.cues = finish_cues(cues, duration);
+        lyrics.credits = credits;
+        lyrics
+    }
+
     pub fn has_lines(&self) -> bool {
         !self.lines.is_empty() || !self.cues.is_empty()
     }
@@ -194,12 +209,12 @@ impl Lyrics {
         let word = &line.words[active_word];
         let progress = if let Some(next_word) = line.words.get(active_word + 1) {
             let span = (next_word.start - word.start).max(0.04);
-            let raw = ((seconds - word.start) / span).clamp(0.0, 1.0) as f32;
-            raw.powf(1.45)
+            let raw = ((seconds - word.start) / span).clamp(0.0, 1.0);
+            smoothstep((raw - 0.32) / 0.68)
         } else if let Some(next_at) = next_start {
             let span = (next_at - word.start).max(0.08);
             let raw = ((seconds - word.start) / span).clamp(0.0, 1.0);
-            smoothstep((raw - 0.22) / 0.78)
+            smoothstep((raw - 0.25) / 0.75)
         } else {
             0.0
         };

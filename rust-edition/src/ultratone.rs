@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod lyricsplus;
 mod paint;
 mod playback;
 mod queue;
