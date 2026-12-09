@@ -53,8 +53,21 @@ jobs:
       - name: Build, test, and package Apple Silicon app
         working-directory: rust-edition
         run: |
-          cargo +stable build --locked --release --target aarch64-apple-darwin
-          cargo +stable test --locked --release --target aarch64-apple-darwin
+          set -o pipefail
+          if ! cargo +stable build --locked --release --target aarch64-apple-darwin > /tmp/mac-build.log 2>&1; then
+            cat /tmp/mac-build.log
+            grep -E "error\[|Undefined symbols|ld:|error:" /tmp/mac-build.log | head -n 10 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 101
+          fi
+          cat /tmp/mac-build.log
+          if ! cargo +stable test --locked --release --target aarch64-apple-darwin -- --nocapture > /tmp/mac-test.log 2>&1; then
+            cat /tmp/mac-test.log
+            (grep -E "FAILED|panicked at|assertion|error\[|Undefined symbols|terminating|exception|signal:" /tmp/mac-test.log || tail -n 15 /tmp/mac-test.log) | head -n 15 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 101
+          fi
+          cat /tmp/mac-test.log
           bash ./macos/package-macos.sh
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
