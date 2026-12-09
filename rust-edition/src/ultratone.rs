@@ -2891,7 +2891,7 @@ mod tests {
 
     #[test]
     fn video_source_follows_wallpaper_across_all_templates() {
-        let dir = PathBuf::from("C:\\tmp\\ultratone-test");
+        let dir = PathBuf::from("ultratone-test");
         let custom_vid = CustomWallpaper {
             file: "loop.mp4".into(),
             name: "loop.mp4".into(),
@@ -2926,7 +2926,8 @@ mod tests {
             };
             assert!(matches!(
                 resolve_video_source(&custom, &dir, Some("https://cdn/canvas.mp4")),
-                wallpaper_video::VideoSource::Custom(path) if path.ends_with("Wallpapers\\loop.mp4")
+                wallpaper_video::VideoSource::Custom(path)
+                    if path == dir.join("Wallpapers").join("loop.mp4")
             ));
 
             let liquid = Settings {

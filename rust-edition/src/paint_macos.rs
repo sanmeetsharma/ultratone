@@ -213,7 +213,6 @@ extern "C" {
     ) -> *const c_void;
 
     fn CGContextSetTextMatrix(c: CGContextRef, t: CGAffineTransform);
-    fn CGContextSetTextPosition(c: CGContextRef, x: CGFloat, y: CGFloat);
 
     static kCTFontAttributeName: *const c_void;
     static kCTForegroundColorAttributeName: *const c_void;
@@ -1506,7 +1505,6 @@ impl Painter {
                     ty: f64::from(y + (ascent - descent) * 0.5 * s),
                 },
             );
-            CGContextSetTextPosition(self.ctx, 0.0, 0.0);
             CTLineDraw(line, self.ctx);
             CGContextRestoreGState(self.ctx);
             CFRelease(line);
@@ -1550,7 +1548,6 @@ impl Painter {
                         ty: f64::from(y + (ascent - descent) * 0.5 * s),
                     },
                 );
-                CGContextSetTextPosition(self.ctx, 0.0, 0.0);
                 CTLineDraw(line, self.ctx);
                 CGContextRestoreGState(self.ctx);
                 CFRelease(line);
