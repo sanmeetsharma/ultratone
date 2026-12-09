@@ -2,7 +2,7 @@
 
 use super::{target_dimensions, VideoFrame};
 use crate::macos::{
-    cls, id, msg_0, msg_1, msg_2, ns_string, sel, AutoreleasePool, CFRelease, CGFloat, CGSize,
+    cls, id, msg_0, msg_1, msg_2, ns_string, sel, AutoreleasePool, CFRelease, CGSize,
 };
 use std::{ffi::c_void, path::Path};
 
@@ -122,26 +122,18 @@ fn open_reader(path_str: &str) -> Result<(ReaderHandle, id, u32, u32, Option<f64
             sel("numberWithUnsignedInt:"),
             K_CV_PIXEL_FORMAT_32_BGRA,
         );
-        let w_num: id = msg_1(cls("NSNumber"), sel("numberWithDouble:"), f64::from(tw) as CGFloat);
-        let h_num: id = msg_1(cls("NSNumber"), sel("numberWithDouble:"), f64::from(th) as CGFloat);
         let _: () = msg_2(
             settings,
             sel("setObject:forKey:"),
             fmt_num,
             kCVPixelBufferPixelFormatTypeKey as id,
         );
-        let _: () = msg_2(
-            settings,
-            sel("setObject:forKey:"),
-            w_num,
-            kCVPixelBufferWidthKey as id,
-        );
-        let _: () = msg_2(
-            settings,
-            sel("setObject:forKey:"),
-            h_num,
-            kCVPixelBufferHeightKey as id,
-        );
+        if tw != w || th != h {
+            let w_num: id = msg_1(cls("NSNumber"), sel("numberWithUnsignedInt:"), tw);
+            let h_num: id = msg_1(cls("NSNumber"), sel("numberWithUnsignedInt:"), th);
+            let _: () = msg_2(settings, sel("setObject:forKey:"), w_num, kCVPixelBufferWidthKey as id);
+            let _: () = msg_2(settings, sel("setObject:forKey:"), h_num, kCVPixelBufferHeightKey as id);
+        }
 
         let output: id = msg_2(
             cls("AVAssetReaderTrackOutput"),

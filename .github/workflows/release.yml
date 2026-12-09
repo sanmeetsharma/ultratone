@@ -48,13 +48,13 @@ jobs:
       ULTRATONE_BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
-      - name: Add Apple Silicon target
-        run: rustup target add aarch64-apple-darwin
+      - name: Ensure Rust toolchain & Apple Silicon target
+        run: rustup target add --toolchain stable aarch64-apple-darwin
       - name: Build, test, and package Apple Silicon app
         working-directory: rust-edition
         run: |
-          cargo +stable test --locked --release --target aarch64-apple-darwin
           cargo +stable build --locked --release --target aarch64-apple-darwin
+          cargo +stable test --locked --release --target aarch64-apple-darwin
           bash ./macos/package-macos.sh
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4

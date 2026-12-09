@@ -64,8 +64,6 @@ struct AudioBufferList {
 }
 
 extern "C" {
-    fn AudioHardwareCreateProcessTap(inDescription: id, outTapID: *mut AudioObjectID) -> OSStatus;
-    fn AudioHardwareDestroyProcessTap(inTapID: AudioObjectID) -> OSStatus;
     fn AudioHardwareCreateAggregateDevice(
         inDescription: id,
         outDeviceID: *mut AudioObjectID,
@@ -99,6 +97,30 @@ extern "C" {
     ) -> OSStatus;
     fn AudioDeviceStart(inDevice: AudioObjectID, inProcID: AudioDeviceIOProcID) -> OSStatus;
     fn AudioDeviceStop(inDevice: AudioObjectID, inProcID: AudioDeviceIOProcID) -> OSStatus;
+}
+
+type CreateProcessTapFn = unsafe extern "C" fn(id, *mut AudioObjectID) -> OSStatus;
+type DestroyProcessTapFn = unsafe extern "C" fn(AudioObjectID) -> OSStatus;
+
+unsafe fn resolve_process_tap_api() -> Option<(CreateProcessTapFn, DestroyProcessTapFn)> {
+    let create_ptr = libc::dlsym(libc::RTLD_DEFAULT, c"AudioHardwareCreateProcessTap".as_ptr());
+    let destroy_ptr = libc::dlsym(libc::RTLD_DEFAULT, c"AudioHardwareDestroyProcessTap".as_ptr());
+    if create_ptr.is_null() || destroy_ptr.is_null() {
+        return None;
+    }
+    Some((
+        std::mem::transmute::<*mut c_void, CreateProcessTapFn>(create_ptr),
+        std::mem::transmute::<*mut c_void, DestroyProcessTapFn>(destroy_ptr),
+    ))
+}
+
+unsafe fn destroy_process_tap(tap_id: AudioObjectID) {
+    if tap_id == 0 {
+        return;
+    }
+    if let Some((_, destroy)) = resolve_process_tap_api() {
+        let _ = destroy(tap_id);
+    }
 }
 
 struct Ring {
@@ -198,7 +220,7 @@ impl Drop for TapSession {
                 let _ = AudioHardwareDestroyAggregateDevice(self.agg_id);
             }
             if self.tap_id != 0 {
-                let _ = AudioHardwareDestroyProcessTap(self.tap_id);
+                destroy_process_tap(self.tap_id);
             }
             if !self.ring_raw.is_null() {
                 drop(Box::from_raw(self.ring_raw));
@@ -210,6 +232,9 @@ impl Drop for TapSession {
 fn open_tap(source: Source) -> Result<TapSession, String> {
     let _pool = AutoreleasePool::new();
     unsafe {
+        let Some((create_tap, _)) = resolve_process_tap_api() else {
+            return Err("CoreAudio Process Tap requires macOS 14.2 or later.".into());
+        };
         let tap_cls = cls("CATapDescription");
         if tap_cls.is_null() {
             return Err("CoreAudio Process Tap requires macOS 14.2 or later.".into());
@@ -245,7 +270,7 @@ fn open_tap(source: Source) -> Result<TapSession, String> {
         let _: () = msg_1(desc, sel("setName:"), ns_string("Ultratone Audio Tap"));
 
         let mut tap_id: AudioObjectID = 0;
-        let status = AudioHardwareCreateProcessTap(desc, &mut tap_id);
+        let status = create_tap(desc, &mut tap_id);
         let _: () = msg_0(desc, sel("release"));
         if status != 0 || tap_id == 0 {
             if status == 0x7768_6f3f {
@@ -282,7 +307,7 @@ fn open_tap(source: Source) -> Result<TapSession, String> {
             CFRelease(tap_uid_ref.cast());
             ns_string(&s)
         } else {
-            let _: OSStatus = AudioHardwareDestroyProcessTap(tap_id);
+            destroy_process_tap(tap_id);
             return Err("Could not read CoreAudio tap identifier.".into());
         };
 
@@ -317,7 +342,7 @@ fn open_tap(source: Source) -> Result<TapSession, String> {
         let mut agg_id: AudioObjectID = 0;
         let agg_status = AudioHardwareCreateAggregateDevice(dict, &mut agg_id);
         if agg_status != 0 || agg_id == 0 {
-            let _: OSStatus = AudioHardwareDestroyProcessTap(tap_id);
+            destroy_process_tap(tap_id);
             return Err(format!("Could not create CoreAudio aggregate tap ({agg_status})."));
         }
 

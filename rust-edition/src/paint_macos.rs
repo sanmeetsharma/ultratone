@@ -3,8 +3,8 @@
 use super::{blend, blur_video_frame, Art, Color, Font, INK, WHITE};
 use crate::{
     macos::{
-        cf_str, cls, msg_2, sel, CFDataCreate, CFIndex, CFRelease, CFRetain,
-        CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+        cf_str, CFDataCreate, CFIndex, CFRelease, CGAffineTransform, CGFloat, CGPoint, CGRect,
+        CGSize,
     },
     playback::Artwork,
     wallpaper::{sun_pulse, SandFlow, Wallpaper},
@@ -176,6 +176,16 @@ extern "C" {
         options: u32,
     );
 
+    fn CTFontCreateUIFontForLanguage(
+        uiType: u32,
+        size: CGFloat,
+        language: *const c_void,
+    ) -> CTFontRef;
+    fn CTFontCreateWithName(
+        name: *const c_void,
+        size: CGFloat,
+        matrix: *const CGAffineTransform,
+    ) -> CTFontRef;
     fn CTFontCreateCopyWithSymbolicTraits(
         font: CTFontRef,
         size: CGFloat,
@@ -213,6 +223,8 @@ extern "C" {
 
 const K_CF_NUMBER_FLOAT64_TYPE: isize = 13;
 const K_CT_FONT_ITALIC_TRAIT: u32 = 1 << 0;
+const K_CT_FONT_BOLD_TRAIT: u32 = 1 << 1;
+const K_CT_FONT_UI_SYSTEM: u32 = 2;
 
 struct Img(CGImageRef, u32, u32);
 impl Drop for Img {
@@ -693,6 +705,10 @@ impl Painter {
         end: (f32, f32),
         stops: &[(f32, Color, f32)],
     ) {
+        let len = (end.0 - start.0).hypot(end.1 - start.1);
+        if len <= 0.1 {
+            return;
+        }
         let mut comps = Vec::with_capacity(stops.len() * 4);
         let mut locs = Vec::with_capacity(stops.len());
         for &(pos, col, al) in stops {
@@ -1345,64 +1361,65 @@ impl Painter {
             return h.0;
         }
         unsafe {
-            let f_ref = match font {
-                Font::Sans => msg_2::<CTFontRef, CGFloat, CGFloat>(
-                    cls("NSFont"),
-                    sel("systemFontOfSize:weight:"),
+            let system_font = || -> CTFontRef {
+                let ui = CTFontCreateUIFontForLanguage(K_CT_FONT_UI_SYSTEM, 48.0, std::ptr::null());
+                if !ui.is_null() {
+                    return ui;
+                }
+                let name = cf_str("HelveticaNeue");
+                let f = CTFontCreateWithName(name, 48.0, std::ptr::null());
+                CFRelease(name);
+                f
+            };
+            let derived_system = |traits: u32| -> CTFontRef {
+                let base = system_font();
+                if base.is_null() || traits == 0 {
+                    return base;
+                }
+                let derived = CTFontCreateCopyWithSymbolicTraits(
+                    base,
                     48.0,
-                    0.0, // NSFontWeightRegular
-                ),
-                Font::Bold => msg_2::<CTFontRef, CGFloat, CGFloat>(
-                    cls("NSFont"),
-                    sel("systemFontOfSize:weight:"),
-                    48.0,
-                    0.4, // NSFontWeightBold
-                ),
-                Font::Heavy => msg_2::<CTFontRef, CGFloat, CGFloat>(
-                    cls("NSFont"),
-                    sel("systemFontOfSize:weight:"),
-                    48.0,
-                    0.62, // NSFontWeightBlack
-                ),
-                Font::Mono => msg_2::<CTFontRef, CGFloat, CGFloat>(
-                    cls("NSFont"),
-                    sel("monospacedSystemFontOfSize:weight:"),
-                    48.0,
-                    0.0,
-                ),
-                Font::LightItalic => {
-                    let light = msg_2::<CTFontRef, CGFloat, CGFloat>(
-                        cls("NSFont"),
-                        sel("systemFontOfSize:weight:"),
-                        48.0,
-                        -0.4, // NSFontWeightLight
-                    );
-                    let italic = CTFontCreateCopyWithSymbolicTraits(
-                        light,
-                        48.0,
-                        std::ptr::null(),
-                        K_CT_FONT_ITALIC_TRAIT,
-                        K_CT_FONT_ITALIC_TRAIT,
-                    );
-                    if !italic.is_null() {
-                        italic
-                    } else {
-                        CFRetain(light) as CTFontRef
-                    }
+                    std::ptr::null(),
+                    traits,
+                    traits,
+                );
+                if !derived.is_null() {
+                    CFRelease(base);
+                    derived
+                } else {
+                    base
                 }
             };
-            let retained = if matches!(font, Font::LightItalic) {
-                f_ref
-            } else {
-                CFRetain(f_ref) as CTFontRef
+            let named = |face: &str| -> CTFontRef {
+                let s = cf_str(face);
+                let f = CTFontCreateWithName(s, 48.0, std::ptr::null());
+                CFRelease(s);
+                if !f.is_null() {
+                    f
+                } else {
+                    system_font()
+                }
             };
-            self.fonts.insert(font, FontHandle(retained));
-            retained
+            let f_ref = match font {
+                Font::Sans => system_font(),
+                Font::Bold => derived_system(K_CT_FONT_BOLD_TRAIT),
+                Font::Heavy => named("HelveticaNeue-CondensedBlack"),
+                Font::Mono => named("Menlo-Regular"),
+                Font::LightItalic => derived_system(K_CT_FONT_ITALIC_TRAIT),
+            };
+            if f_ref.is_null() {
+                return std::ptr::null();
+            }
+            self.fonts.insert(font, FontHandle(f_ref));
+            f_ref
         }
     }
 
     fn build_line(&mut self, text: &str, font: Font, color: Color, alpha: f32, stroke: Option<f64>) -> (CTLineRef, f32, f32, f32) {
         let font_ref = self.font_ref(font);
+        if font_ref.is_null() {
+            return (std::ptr::null(), 0.0, 0.0, 0.0);
+        }
         unsafe {
             let comps: [CGFloat; 4] = [
                 f64::from(color[0]),
